@@ -1,0 +1,109 @@
+/// Lets people who look at the same dashboard share one answer.
+///
+/// Someone who asks what is already being worked out waits for that. A finished answer is used again for a while that
+/// depends on how long it took, so one kind of question never takes much of the server's time however many ask it, while
+/// quick ones stay up to date.
+namespace bloodcount
+
+/// Answers kept at most.
+pub const KEPT: u64 = 32
+/// An answer is used again for this many times as long as it took, and never longer than `REUSE_MOST`.
+const REUSE_TIMES: u64 = 10
+const REUSE_MOST: u64 = 5_000_000_000
+/// Every page asks for a range that ends at its own "now". Ends this many seconds apart count as the same.
+const NOW_SLACK: u32 = 10
+/// How far from the server's clock an end can be and still mean "now".
+const NOW_NEAR: u32 = 60
+
+struct Told {
+    site: str = "",
+    /// `State.changes` when it was asked. A changed setting makes older answers useless.
+    changes: u64 = 0,
+    question: Question = Question { points: [], to: 0, before: 0 },
+    running: bool = false,
+    /// Goes up each time the place is used, so that those who waited can tell whose answer it is.
+    turn: u64 = 0,
+    began: u64 = 0,
+    until: u64 = 0,
+    /// Empty if it couldn't be answered.
+    body: str = "",
+}
+
+/// `Turns.busy` has one place for each in the list, taken while its answer is being worked out.
+pub struct Answers { list: Vec<Told> }
+
+pub fn Answers.new() -> Answers {
+    let list: Vec<Told> = []
+    for _ in 0..KEPT { list.push(Told {}) }
+    Answers { list }
+}
+
+/// What to do about a question.
+pub enum Claim {
+    /// Here is the answer.
+    Ready(str),
+    /// Work it out, then call `finish` with this place.
+    Yours(u64),
+    /// Work it out. There is no room to share it.
+    Unshared,
+}
+
+/// Whether the answer to `a` also answers `b`, asked at `now`.
+pub fn same_question(a: Question, b: Question, now: u32) -> bool {
+    if a.points != b.points || a.limit != b.limit || a.journey != b.journey || a.filters != b.filters || a.clock != b.clock { return false }
+    if a.to == b.to && a.before == b.before { return true }
+    apart(a.to, now) <= NOW_NEAR && apart(b.to, now) <= NOW_NEAR && apart(a.to, b.to) <= NOW_SLACK && apart(a.before, b.before) <= NOW_SLACK
+}
+
+priv fn apart(a: u32, b: u32) -> u32 { if a > b { a - b } else { b - a } }
+
+/// What a waiting question has to do next.
+enum Next { Take(Claim), Wait(u64, u64) }
+
+/// Finds an answer, waits for one that is on its way, or makes room for a new one.
+pub fn claim(answers: std.sync.Shared<std.sync.Mutex<Answers>>, turns: std.sync.Shared<Turns>, site: str, changes: u64, q: Question, now: u32) -> Claim needs { std.sys.Clock } {
+    loop {
+        let next = std.sync.Shared.with_mutex(answers, { mut a => look_up(mut a.list, turns, site, changes, q, now, std.sys.Clock.now()) })
+        match next {
+            .Take(c) => return c
+            .Wait(k, turn) => {
+                std.sync.Shared.with(turns, { t =>
+                    t.busy[k].acquire(1)
+                    t.busy[k].release(1)
+                })
+                let body = std.sync.Shared.with_mutex(answers, { mut a => if a.list[k].turn == turn && !a.list[k].running { a.list[k].body.clone() } else { "" } })
+                if !body.is_empty() { return .Ready(body) }
+            }
+        }
+    }
+}
+
+priv fn look_up(mut list: Vec<Told>, turns: std.sync.Shared<Turns>, site: str, changes: u64, q: Question, now: u32, clock: u64) -> Next {
+    let room: Option<u64> = .None
+    for k in 0..list.len() {
+        let running = list[k].running
+        if list[k].turn > 0 && list[k].changes == changes && list[k].site == site && same_question(list[k].question, q, now) {
+            if running { return .Wait(k, list[k].turn) }
+            if clock < list[k].until && !list[k].body.is_empty() { return .Take(.Ready(list[k].body.clone())) }
+            room = .Some(k)
+            break
+        }
+        if !running && (room.is_none() || list[k].began < list[room ?? 0].began) { room = .Some(k) }
+    }
+    let .Some(k) = room else { return .Take(.Unshared) }
+    // Someone who waited for the last answer here may hold this, but only for a moment.
+    std.sync.Shared.with(turns, { t => t.busy[k].acquire(1) })
+    let turn = list[k].turn + 1
+    list[k] = Told { site: site.clone(), changes, question: q.clone(), running: true, turn, began: clock }
+    .Take(.Yours(k))
+}
+
+/// Hands out the answer worked out for place `k`, or lets others try if there is none. `took` is in nanoseconds.
+pub fn finish(answers: std.sync.Shared<std.sync.Mutex<Answers>>, turns: std.sync.Shared<Turns>, k: u64, body: str, took: u64) {
+    std.sync.Shared.with_mutex(answers, { mut a =>
+        a.list[k].running = false
+        a.list[k].body = body.clone()
+        a.list[k].until = a.list[k].began + std.num.min(took * REUSE_TIMES, REUSE_MOST)
+    })
+    std.sync.Shared.with(turns, { t => t.busy[k].release(1) })
+}

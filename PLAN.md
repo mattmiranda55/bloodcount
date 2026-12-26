@@ -43,15 +43,17 @@ of concept, and Umami (JavaScript on Postgres) is the one to beat. It replaces a
     most the last 0.2 s, where it used to lose up to 0.6 s, and more with longer questions.
 14. Questions run side by side: done. They share stores that can't change while anyone reads them. Changes wait until
     nobody is, and keep new questions out while they wait. Questions join others for at most 2 s before that happens.
+15. People who ask the same share an answer: done. Ranges that end "now" count as the same if they end within 10 s of each
+    other. An answer can be up to 5 s old, on top of the 2 s in stage 14.
 
 ## Known gaps
 
 - Share links have one limit between them, so someone who overuses one slows the shared pages of every site.
 - Goals follow a visitor across visits, but not past the change of visitor numbers every 30 days.
-- macOS keeps some of the memory a large query freed even after the server hands it back. On Linux with 10
-  million events, 111 MB after 90-day questions became 83 MB once quiet.
+- macOS keeps some of the memory a large query freed even after the server hands it back. On Linux nearly
+  all of it goes back, but only with `MALLOC_ARENA_MAX=2`, which the program can't set for itself yet.
 - Every distinct page, source and so on stays in memory for good.
 - Data from before events moved to column files can't be read, and is refused.
-- Questions about the same moment aren't shared, so ten people opening the same dashboard cost ten times as much.
+- Answers are shared only between people in the same time zone, because their days start at the same moment.
 - Queries wait for the daily deletion of old events, which takes about 1 s with 50 million events.
 - The web server package doesn't give handlers the visitor's address, so a proxy has to supply it.

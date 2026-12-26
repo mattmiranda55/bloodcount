@@ -86,25 +86,27 @@ priv fn serve(args: [str], dir: str) needs {
     defer std.sync.Shared.release_mutex(move desk)
     let turns = std.sync.Shared.new(Turns.new())
     defer std.sync.Shared.release(move turns)
+    let answers = std.sync.Shared.new_mutex(Answers.new())
+    defer std.sync.Shared.release_mutex(move answers)
     let readings = std.sync.Shared.new_mutex(Readings.new())
     defer std.sync.Shared.release_mutex_with(move readings) { move r => r.close() }
     let shared = std.sync.Shared.new_mutex(move state)
     defer std.sync.Shared.release_mutex(move shared)
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
-    // As many questions as run side by side. One already uses every core, so more would only take more memory.
-    let pool = http.WorkerPool.new(http.WorkerConfig { workers: 4 }) catch { _ => fail Usage { why: "this computer allows too few threads" } }
+    // Most of these only wait, for an answer someone else asked for too or for their turn. See `Turns`.
+    let pool = http.WorkerPool.new(http.WorkerConfig { workers: 16 }) catch { _ => fail Usage { why: "this computer allows too few threads" } }
     defer pool.release()
     let stop = std.sync.WaitFlag.new()
     let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: if public { http.ANY_ADDR } else { http.LOOPBACK }, port: port.to_u16() })?
     defer handle.release()
     std.sys.Stdio.eprintln("bloodcount: open http://localhost:$port")
-    provide { http.SseHub.None, Backroom(front, inbox.share(), desk.share(), turns.share(), readings, shared.share()) } {
+    provide { http.SseHub.None, Backroom(front, inbox.share(), desk.share(), turns.share(), answers.share(), readings, shared.share()) } {
         scope {
             let workers = fork { pool.run() }
             let keeper = fork { upkeep(inbox, desk, turns, readings, shared, stop) }
             let saver = fork { save_while_busy(inbox, desk, stop) }
-            let ended = provide { App.Live(front, inbox.share(), desk.share(), turns.share(), readings, shared.share()), http.Exchange.FromApp, http.WorkerLane.FromPool(pool), http.PipeLane.None, http.Ticker.None } {
+            let ended = provide { App.Live(front, inbox.share(), desk.share(), turns.share(), answers.share(), readings, shared.share()), http.Exchange.FromApp, http.WorkerLane.FromPool(pool), http.PipeLane.None, http.Ticker.None } {
                 try { server.run_on_signals(signals)?; Option<Usage>.None } catch {
                     std.sys.IoError { path, kind } => .Some(Usage { why: "the server stopped: $path ${std.text.show(kind)}" })
                     _ => .Some(Usage { why: "two routes clash" })

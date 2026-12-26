@@ -4,14 +4,21 @@
 /// stores being read are here and can't change. Anything that changes a site first waits until it is alone, brings
 /// everything home and adds what arrived in the meantime.
 ///
-/// Lock order: a turn, the state, the desk or the list of stores here, the inbox.
+/// Lock order: permission to work, a turn, the state, the desk or the list of stores here, the inbox.
 namespace bloodcount
 
 pub struct Turns {
     /// Whoever wants to be alone keeps this shut while waiting, so new questions can't keep them waiting for ever.
     door: std.sync.Semaphore,
     seats: std.sync.Semaphore,
+    /// How many more questions may be worked out right now.
+    work: std.sync.Semaphore,
+    /// Taken while a shared answer is being worked out; see `Answers`.
+    pub busy: Vec<std.sync.Semaphore>,
 }
+
+/// One question already uses every core, so working out more at once would only take more memory.
+const AT_ONCE: u64 = 4
 
 /// More than there are threads to ask questions.
 const SEATS: u64 = 64
@@ -24,7 +31,11 @@ linear struct Reading { site: str, store: std.sync.Shared<Store> }
 
 pub linear struct Readings { list: Vec<Reading> }
 
-pub fn Turns.new() -> Turns { Turns { door: std.sync.Semaphore.new(1), seats: std.sync.Semaphore.new(SEATS) } }
+pub fn Turns.new() -> Turns {
+    let busy: Vec<std.sync.Semaphore> = []
+    for _ in 0..KEPT { busy.push(std.sync.Semaphore.new(1)) }
+    Turns { door: std.sync.Semaphore.new(1), seats: std.sync.Semaphore.new(SEATS), work: std.sync.Semaphore.new(AT_ONCE), busy }
+}
 
 pub fn Readings.new() -> Readings { Readings { list: Vec.new_linear<Reading>() } }
 
@@ -63,6 +74,12 @@ pub fn Turns.sit(t: Turns) {
 }
 
 pub fn Turns.stand(t: Turns) { t.seats.release(1) }
+
+/// Waits until few enough questions are being worked out. Take a seat only after this, so that nobody who wants to be
+/// alone has to wait for a queue.
+pub fn Turns.start_work(t: Turns) { t.work.acquire(1) }
+
+pub fn Turns.end_work(t: Turns) { t.work.release(1) }
 
 /// What one question reads. It stays the same whatever happens to the site.
 pub linear struct Look { pub store: std.sync.Shared<Store>, pub cols: Cols, pub goals: Vec<Goal> }

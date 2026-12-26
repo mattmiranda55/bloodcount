@@ -46,7 +46,7 @@ def busy(stop, times):
     c, now = connect(), int(time.time())
     points = [now - 86400 * (90 - i) for i in range(90)]
     while not stop.is_set():
-        status, _, ms = ask(c, "POST", f"/api/stats/{site}", {"points": points, "to": now + 60, "before": now - 86400 * 180})
+        status, _, ms = ask(c, "POST", f"/api/stats/{site}", {"points": points, "to": now + 60, "before": now - 86400 * 180 - len(times) * 60})
         assert status == 200, status
         times.append(ms)
 

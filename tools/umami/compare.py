@@ -58,10 +58,16 @@ def umami_page(start, end):
     return (time.perf_counter() - began) * 1000, answers
 
 
+times_asked = 0
+
+
 def blood_page(start, end, days):
+    # A slightly different comparison each time, or the server would hand out its last answer again.
+    global times_asked
+    times_asked += 1
     began = time.perf_counter()
     points = [start + i * 86400 for i in range(days)]
-    a = ask(blood, "POST", f"/api/stats/{site}", {"points": points, "to": end, "before": start - (end - start), "limit": 50, "journey": 3})
+    a = ask(blood, "POST", f"/api/stats/{site}", {"points": points, "to": end, "before": start - (end - start) - times_asked * 60, "limit": 50, "journey": 3})
     return (time.perf_counter() - began) * 1000, a
 
 

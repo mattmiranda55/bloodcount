@@ -41,6 +41,10 @@ Set `BLOODCOUNT_PASSWORD`, run `./bloodcount serve --public`, and put Caddy or C
 proxy also has to pass on each visitor's address, in `X-Forwarded-For` or `CF-Connecting-IP`; without one, visitors who
 use the same browser are counted as one person.
 
+On Linux, start it with `MALLOC_ARENA_MAX=2` set. Otherwise every thread keeps memory it no longer needs. With 10 million
+events and four 90-day questions at a time, that took it from 348 to 175 MB while busy and from 237 to 27 MB once quiet,
+at the same speed.
+
 **Share links:** under Set up, a site can get a link that shows its numbers without the password. People with the link
 can't change anything or see other sites, and turning it off stops it at once. All share links together get at most a
 quarter of the server's time, after a burst of 3 seconds, so nobody with a link can keep you from your own dashboard. If
@@ -62,6 +66,9 @@ one is used that hard, everyone looking at a shared page has to wait for their n
   in a way that a power cut can't leave half done.
 - **Side by side:** up to four questions are answered at once, so a quick look at today doesn't wait for someone's 90
   days. While others are running, an answer can miss the last few seconds of events. Each needs its own memory.
+- **Shared answers:** people looking at the same dashboard share one answer, which is used again for ten times as long as
+  it took, at most 5 seconds. So small sites are always up to date, and a crowd on a large one costs little more than one
+  person. A change to a site's settings shows at once.
 - **No waiting:** events are received on their own thread. With 50 million events stored and the dashboard asked for
   over and over, 99% of new events were still accepted within about 7 ms.
 
@@ -94,6 +101,9 @@ owner's own 90-day dashboard at about 0.5 s, and 1 s at worst, close to its usua
 
 On the same Linux computer, a question about one day took 17 ms while a 90-day one was always running, and 19 ms with
 three of them. When questions waited for each other that was 349 and 691 ms. Three at once used 245 MB instead of 101 MB.
+
+With 50 people on the same 90-day dashboard, each asking every 2 seconds, most answers there took 1 ms and the processor was
+8% busy. Before answers were shared they took 12 s, and it was 95% busy.
 
 On a real Vue site the script made no measurable difference to page load, even when the analytics server took
 400 ms to answer.

@@ -28,10 +28,10 @@ struct Event { site: str, url: str, referrer: str = "", name: str = "", zone: st
 @derive(std.Json)
 struct NewSite { name: str, domain: str = "" }
 
-@derive(std.Json)
+@derive(std.Json, Eq)
 struct Choice { by: str, value: str }
 
-@derive(std.Json)
+@derive(std.Json, Eq)
 struct Question { points: Vec<u32>, to: u32, before: u32, limit: u64 = 10, filters: Vec<Choice> = [], clock: Vec<Shift> = [], journey: u64 = 0 }
 
 @derive(std.Json)
@@ -152,7 +152,7 @@ priv fn stats(store: Store, cols: Cols, goals: Vec<Goal>, q: Question, filters: 
     let answered = answer(store, cols, Ask { points: q.points.clone(), to: q.to, filters: kept, limit: q.limit })
     let here = live(store, cols, live_since(now)).visitors
     let micros = (std.sys.Clock.now() - began) / 1000
-    http.Response.json(200, Reply { now: answered, before, insights: more, journeys: paths, goals: goals.clone(), live: here, events: store.len(), micros })
+    json_text(std.json.encode(Reply { now: answered, before, insights: more, journeys: paths, goals: goals.clone(), live: here, events: store.len(), micros }))
 }
 
 const MOST_GOALS: u64 = 20
@@ -213,7 +213,7 @@ priv fn is_json(req: http.Request) -> bool { (req.header("content-type") ?? "").
 
 /// Events and files are answered at once by the thread that owns the connections. Everything that reads or changes a
 /// site is slow enough to go to a worker, so it can't hold up incoming events.
-pub layer App.Live(front: Front, move inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, move desk: std.sync.Shared<std.sync.Mutex<Desk>>, move turns: std.sync.Shared<Turns>, readings: std.sync.Shared<std.sync.Mutex<Readings>>, move state: std.sync.Shared<std.sync.Mutex<State>>): http.App needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+pub layer App.Live(front: Front, move inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, move desk: std.sync.Shared<std.sync.Mutex<Desk>>, move turns: std.sync.Shared<Turns>, move answers: std.sync.Shared<std.sync.Mutex<Answers>>, readings: std.sync.Shared<std.sync.Mutex<Readings>>, move state: std.sync.Shared<std.sync.Mutex<State>>): http.App needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", R_INDEX)?
         b.add(.Get, "/app.js", R_APP)?
@@ -233,15 +233,15 @@ pub layer App.Live(front: Front, move inbox: std.sync.Shared<std.sync.Mutex<Inbo
         b.add_with_plan(.Get, "/api/share/{token}/live", R_SHARED_LIVE, .Worker {})?
     }
 
-    fn handle(mut req: http.Request) -> http.Response { route(front, inbox, desk, turns, readings, state, req) }
+    fn handle(mut req: http.Request) -> http.Response { route(front, inbox, desk, turns, answers, readings, state, req) }
 }
 
 /// Answers the routes marked `.Worker` above, on another thread.
-pub layer Backroom(front: Front, move inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, move desk: std.sync.Shared<std.sync.Mutex<Desk>>, move turns: std.sync.Shared<Turns>, readings: std.sync.Shared<std.sync.Mutex<Readings>>, move state: std.sync.Shared<std.sync.Mutex<State>>): http.WorkerHandler needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
-    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(route(front, inbox, desk, turns, readings, state, req)) }
+pub layer Backroom(front: Front, move inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, move desk: std.sync.Shared<std.sync.Mutex<Desk>>, move turns: std.sync.Shared<Turns>, move answers: std.sync.Shared<std.sync.Mutex<Answers>>, readings: std.sync.Shared<std.sync.Mutex<Readings>>, move state: std.sync.Shared<std.sync.Mutex<State>>): http.WorkerHandler needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(route(front, inbox, desk, turns, answers, readings, state, req)) }
 }
 
-priv fn route(front: Front, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, turns: std.sync.Shared<Turns>, readings: std.sync.Shared<std.sync.Mutex<Readings>>, state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+priv fn route(front: Front, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, turns: std.sync.Shared<Turns>, answers: std.sync.Shared<std.sync.Mutex<Answers>>, readings: std.sync.Shared<std.sync.Mutex<Readings>>, state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     if http.unmatched_response(req) is .Some(a) { return a }
     let now = seconds_now()
     if req.route_id == R_SEND { return receive(front, inbox, req, now).with_header("Access-Control-Allow-Origin", "*") }
@@ -254,10 +254,10 @@ priv fn route(front: Front, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, desk:
         R_SHARED_PAGE => file("text/html; charset=utf-8", INDEX_HTML).with_header("X-Robots-Tag", "noindex")
         R_APP => file("text/javascript; charset=utf-8", APP_JS)
         R_STYLE => file("text/css; charset=utf-8", STYLE_CSS)
-        R_STATS => ask(inbox, desk, turns, readings, state, req, now)
-        R_LIVE => ask(inbox, desk, turns, readings, state, req, now)
-        R_SHARED_STATS => ask(inbox, desk, turns, readings, state, req, now)
-        R_SHARED_LIVE => ask(inbox, desk, turns, readings, state, req, now)
+        R_STATS => ask(inbox, desk, turns, answers, readings, state, req, now)
+        R_LIVE => ask(inbox, desk, turns, answers, readings, state, req, now)
+        R_SHARED_STATS => ask(inbox, desk, turns, answers, readings, state, req, now)
+        R_SHARED_LIVE => ask(inbox, desk, turns, answers, readings, state, req, now)
         // These look at the sites only for a moment, so they needn't wait for questions.
         R_SITES => std.sync.Shared.with_mutex(state, { mut st =>
             if st.lent_at.is_none() { st.absorb(inbox) }
@@ -274,6 +274,7 @@ priv fn route(front: Front, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, desk:
             std.sync.Shared.with_mutex(state, { mut st =>
                 st.come_home(desk, readings)
                 st.absorb(inbox)
+                st.changes += 1
                 respond(mut st, inbox, req, now)
             })
         }
@@ -299,27 +300,61 @@ priv fn freshen(inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, desk: std.sync.Sh
 }
 
 /// Answers a question about one site, side by side with any others.
-priv fn ask(inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, turns: std.sync.Shared<Turns>, readings: std.sync.Shared<std.sync.Mutex<Readings>>, state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request, now: u32) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+priv fn ask(inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, turns: std.sync.Shared<Turns>, answers: std.sync.Shared<std.sync.Mutex<Answers>>, readings: std.sync.Shared<std.sync.Mutex<Readings>>, state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request, now: u32) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let key = req.param(0) ?? ""
     let by_link = req.route_id == R_SHARED_STATS || req.route_id == R_SHARED_LIVE
     let lost = if by_link { NOT_SHARED } else { "no such site" }
-    let .Some(id) = std.sync.Shared.with_mutex(state, { mut st => st.id_for(key, by_link) }) else { return problem(404, lost) }
+    let .Some(found) = std.sync.Shared.with_mutex(state, { mut st => st.id_for(key, by_link).map { move id => (id, st.changes) } }) else { return problem(404, lost) }
+    let (id, changes) = found
     let wants = Wants {}
     if req.route_id == R_STATS || req.route_id == R_SHARED_STATS {
         wants = read_question(req.body_bytes()) catch { Unclear { why } => return problem(400, why) }
     }
+    let place: Option<u64> = .None
+    if wants.question is .Some(q) {
+        match claim(answers, turns, id, changes, q, now) {
+            .Ready(body) => return json_text(body)
+            .Yours(k) => place = .Some(k)
+            .Unshared => ()
+        }
+    }
+    let (told, took) = work(inbox, desk, turns, readings, state, id, wants, by_link, lost, now)
+    if place is .Some(k) {
+        let body = if told.status == 200 { text_of(told) } else { "" }
+        finish(answers, turns, k, body, took)
+    }
+    told
+}
+
+priv fn json_text(body: str) -> http.Response { http.Response.text(200, body.clone()).with_content_type("application/json") }
+
+priv fn text_of(r: http.Response) -> str {
+    if r.body is .Text(t) { t.clone() } else { "" }
+}
+
+/// Works out an answer when it is its turn, and says how many nanoseconds that took. Questions by share links have an
+/// allowance, which waiting isn't counted in.
+priv fn work(inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, turns: std.sync.Shared<Turns>, readings: std.sync.Shared<std.sync.Mutex<Readings>>, state: std.sync.Shared<std.sync.Mutex<State>>, id: str, wants: Wants, by_link: bool, lost: str, now: u32) -> (http.Response, u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     if by_link {
-        let wait = std.sync.Shared.with_mutex(state, { mut st => 
+        // Checked before waiting too, so that refusals are quick.
+        let wait = std.sync.Shared.with_mutex(state, { mut st => st.links.wait(std.sys.Clock.now()) })
+        if wait > 0 { return (links_busy(wait), 0) }
+    }
+    std.sync.Shared.with(turns, { t => t.start_work() })
+    defer std.sync.Shared.with(turns, { t => t.end_work() })
+    if by_link {
+        let wait = std.sync.Shared.with_mutex(state, { mut st =>
             let wait = st.links.wait(std.sys.Clock.now())
             if wait == 0 { st.links.start() }
             wait
         })
-        if wait > 0 { return links_busy(wait) }
+        if wait > 0 { return (links_busy(wait), 0) }
     }
     let began = std.sys.Clock.now()
     let told = answer_with(inbox, desk, turns, readings, state, id, wants, lost, now)
-    if by_link { std.sync.Shared.with_mutex(state, { mut st => st.links.spend(began, std.sys.Clock.now()) }) }
-    told
+    let ended = std.sys.Clock.now()
+    if by_link { std.sync.Shared.with_mutex(state, { mut st => st.links.spend(began, ended) }) }
+    (told, ended - began)
 }
 
 priv fn open_look(inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, readings: std.sync.Shared<std.sync.Mutex<Readings>>, state: std.sync.Shared<std.sync.Mutex<State>>, id: str) -> Look needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, NoSite } {

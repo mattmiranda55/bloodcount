@@ -109,6 +109,8 @@ pub struct State {
     /// Something needed a lot of memory for a moment: starting, a question, or deleting old events.
     pub used_memory: bool,
     pub links: Allowance = Allowance {},
+    /// Goes up with every change to a site or its settings.
+    pub changes: u64 = 0,
     /// When the sites were lent out to questions, if they are.
     pub lent_at: Option<u64> = .None,
     /// Problems from the last upkeep.
