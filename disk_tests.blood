@@ -1,0 +1,172 @@
+namespace bloodcount
+
+/// Predictable traffic: 7 visitors, a new visit now and then, a few custom events.
+fn sample(i: u64) -> Hit {
+    let who = (i * 5) % 7
+    Hit {
+        ts: (1_700_000_000 + i * 400).to_u32(),
+        visitor: 1000 + who,
+        texts: [
+            "/page-${i % 5}", if i % 6 == 5 { "signup" } else { "" }, if who < 3 { "google.com" } else { "" }, "",
+            if who % 2 == 0 { "GB" } else { "US" }, "Chrome", "macOS", if who == 1 { "Mobile" } else { "Desktop" },
+        ],
+    }
+}
+
+fn built_from(n: u64) -> Store {
+    let s = Store.new(1)
+    for i in 0..n { s.add(sample(i)) }
+    s
+}
+
+/// Two stores hold the same thing exactly when their full packs are the same bytes.
+fn dump(s: Store) -> Vec<u8> {
+    let bytes = encode_pack(s, mark_of(Store.new(1)))
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+test "visits split after half an hour of quiet" {
+    let s = Store.new(1)
+    let h = sample(0)
+    for gap in [0u32, 1800, 1801, 10] {
+        h.ts += gap
+        s.add(h)
+    }
+    assert s.visit == [0, 0, 1, 1]
+    assert s.visit_visitor == [0, 0]
+}
+
+test "time never runs backwards" {
+    let s = Store.new(1)
+    let h = sample(9)
+    s.add(h)
+    h.ts -= 500
+    s.add(h)
+    assert s.ts[0] == s.ts[1]
+    assert s.row_at(s.ts[0]) == 0 && s.row_at(s.ts[0] + 1) == 2
+}
+
+test "a log record survives a round trip and rejects any changed byte" {
+    let out = std.bytes.Bytes.new()
+    push_hit(mut out, sample(5))
+    let (back, next) = read_hit(out.view_of(), 0) ?? (sample(0), 0)
+    assert back == sample(5)
+    assert next == out.len()
+    for i in 0..out.len() {
+        let bent = out.view_of().to_vec()
+        bent[i] ^= 1
+        assert read_hit(bent.view_of(), 0).is_none()
+        assert read_hit(out.view_of()[0..i], 0).is_none()
+    }
+}
+
+test "a site reopens the same after packing and logging" {
+    provide { std.sys.MemFs } {
+        let (s, log) = open_log("/d", 1, 10)?
+        for i in 0..37 {
+            record(mut s, mut log, sample(i))
+            if i % 4 == 3 { save(s, mut log)? }
+        }
+        save(s, mut log)?
+        let (again, _) = open_log("/d", 2, 10)?
+        assert dump(again) == dump(built_from(37))
+        assert std.sys.Fs.exists(seg_path("/d", 1))?
+    }
+}
+
+test "a damaged pack is refused, not read" {
+    provide { std.sys.MemFs } {
+        let (s, log) = open_log("/d", 1, 5)?
+        for i in 0..6 { record(mut s, mut log, sample(i)) }
+        save(s, mut log)?
+        let bytes = std.sys.Fs.read(seg_path("/d", 0))?
+        bytes[bytes.len() / 2] ^= 4
+        std.sys.Fs.write(seg_path("/d", 0), bytes)?
+        let refused = try { let _ = open_log("/d", 1, 5)?; false } catch { Damaged { .. } => true, std.sys.IoError { .. } => false }
+        assert refused
+    }
+}
+
+/// Saves in small steps with a pack every 5 events, so a cut can land inside every kind of write.
+layer Cuts: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    let acked: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0)
+
+    fn setup() fails { std.sys.IoError } {
+        std.sync.Shared.with(acked, { a => a.store(0, .SeqCst) })
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let (s, log) = reopen()?
+        for i in 0..12 {
+            record(mut s, mut log, sample(i))
+            if i % 2 == 1 {
+                save(s, mut log)?
+                std.sync.Shared.with(acked, { a => a.store(i + 1, .SeqCst) })
+            }
+        }
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let floor = std.sync.Shared.with(acked, { a => a.load(.SeqCst) })
+        let (s, log) = reopen()?
+        let n = s.len()
+        if n < floor || dump(s) != dump(built_from(n)) { return false }
+        // The recovered site must also accept the rest and still be readable.
+        for i in n..14 {
+            record(mut s, mut log, sample(i))
+            save(s, mut log)?
+        }
+        let (last, _) = reopen()?
+        dump(last) == dump(built_from(14))
+    }
+}
+
+fn reopen() -> (Store, Log) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { open_log("/d", 1, 5)? } catch {
+        Damaged { path, .. } => fail std.sys.IoError { path, kind: .Invalid }
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+}
+
+test "a power cut at any moment never loses or doubles a saved event" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Cuts } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+        assert sweep.edges() > 20
+    }
+}
+
+/// Fails one save, retries, then cuts the power without the program ever noticing the disk was fine again.
+fn retried(faults: std.sim.SimFsFaults, seed: u64) -> bool fails { std.sys.IoError, Damaged } {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        let (s, log) = open_log("/d", 1, 5)?
+        std.sim.Disk.faults(faults)
+        let acked: u64 = 0
+        for i in 0..12 {
+            record(mut s, mut log, sample(i))
+            let ok = try { save(s, mut log)?; true } catch { std.sys.IoError { .. } => false }
+            if ok { acked = i + 1 }
+        }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 << 30 })
+        std.sim.Disk.crash(seed)
+        let (again, _) = open_log("/d", 1, 5)?
+        again.len() >= acked && dump(again) == dump(built_from(again.len()))
+    }
+}
+
+test "a failed write can be retried without losing or doubling events" {
+    for at in 1..=40 {
+        assert retried(std.sim.SimFsFaults { eio_at: at, space: 1 << 30 }, at)?
+    }
+}
+
+test "a failed rename or folder sync can be retried without losing or doubling events" {
+    for at in 1..=40 {
+        assert retried(std.sim.SimFsFaults { eio_at: 0, space: 1 << 30, meta_eio_at: at }, at)?
+    }
+}

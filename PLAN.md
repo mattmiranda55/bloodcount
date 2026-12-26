@@ -1,0 +1,35 @@
+# Bloodcount plan
+
+A web analytics engine in Blood: one program that receives events, stores them and serves the dashboard. It is a proof
+of concept, and Umami (JavaScript on Postgres) is the one to beat. It replaces an earlier plan for a SQL engine.
+
+## Decisions
+
+- **Fixed questions, no SQL.** The dashboard's questions are known in advance, so each is a hand-written scan.
+- **Facts per visit are stored per visit.** An event is only time, visit, page and event name: 16 bytes.
+- **Visits and visitors are numbered from 0.** Counting distinct ones is an array lookup instead of a hash table.
+- **Rows are in time order.** A range of time is a range of rows, found by binary search.
+- **Log, then pack.** Events go to a log synced every 200 ms. Every 200,000 events are packed into a permanent file.
+- **Filters choose visits.** Filtering by a page shows everything about the visits that viewed it.
+- **No cookies.** Visitor hashes rotate every 30 days, so longer ranges count returning visitors more than once.
+
+## Carried over from the SQL engine tests
+
+- Column scans in Blood ran within 1% of C on 9 of 12 timings.
+- Halving a column's size doubled scan speed, while 10 cores made sums only 1.8 times faster.
+- In hot loops, `if` inside a sum blocks SIMD; a mask does not.
+
+## Stages
+
+1. Storage: done, with power-cut tests.
+2. Queries: done, checked against a slow recount.
+3. Server and tracking script: written, being tested.
+4. Dashboard.
+5. Benchmarks: page load on a real site with and without the script, events received per second, and dashboard speed
+   with millions of events.
+
+## Known gaps
+
+- All events are held in memory.
+- Old data can't be deleted by date.
+- The web server package doesn't give handlers the visitor's address, so a proxy has to supply it.

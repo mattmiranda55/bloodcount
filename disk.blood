@@ -1,0 +1,234 @@
+/// Keeps a site's events safe on disk.
+///
+/// New events go to `wal-N.log`. Once enough collect, everything new since the last pack is written to the
+/// permanent column file `seg-N.bhs` and the log moves on to `N + 1`. A log is only read if its pack is missing,
+/// so a crash at any point leaves each event counted once.
+namespace bloodcount
+
+pub const MAGIC: u32 = 0x31534842
+/// Events a log holds before it is packed.
+pub const PACK_AT: u64 = 200_000
+
+@derive(Show)
+pub struct Damaged { pub path: str, pub why: str }
+
+/// How much of each column is already in permanent files.
+@derive(Copy)
+struct Mark { events: u64, visits: u64, visitors: u64, dicts: [u64; 8] }
+
+pub struct Log {
+    pub dir: str,
+    /// Number of the current log, and of the next pack.
+    seq: u64,
+    /// Bytes of the current log known to be good.
+    good: u64,
+    logged: u64,
+    pending: std.bytes.Bytes,
+    pub waiting: u64,
+    packed: Mark,
+    pack_at: u64,
+}
+
+pub fn mark_of(s: Store) -> Mark {
+    let dicts: [u64; 8] = [0; 8]
+    for d in 0..DIMS { dicts[d] = s.dicts[d].len() }
+    Mark { events: s.ts.len(), visits: s.visit_visitor.len(), visitors: s.visitor_hash.len(), dicts }
+}
+
+pub fn wal_path(dir: str, n: u64) -> str { std.path.join(dir, "wal-$n.log") }
+pub fn seg_path(dir: str, n: u64) -> str { std.path.join(dir, "seg-$n.bhs") }
+
+// ---- log records ----
+
+pub fn push_hit(mut out: std.bytes.Bytes, h: Hit) {
+    let body = std.bytes.Bytes.with_capacity(128)
+    body.push_u32_le(h.ts)
+    body.push_u64_le(h.visitor)
+    for t in h.texts {
+        body.push_u16_le(t.len().to_u16())
+        body.push_str(t)
+    }
+    out.push_u32_le(body.len().to_u32())
+    out.push_u64_le(std.hash.wyhash(body.view_of(), MAGIC.to_u64()))
+    out.push_bytes(body.view_of())
+}
+
+/// Reads the record at `at`, or `None` if it is missing, cut short or altered.
+pub fn read_hit(b: [u8], at: u64) -> Option<(Hit, u64)> {
+    if at + 12 > b.len { return .None }
+    let len = std.bytes.load_u32_le(b, at).to_u64()
+    let start = at + 12
+    if len < 12 || start + len > b.len { return .None }
+    let body = b[start..start + len]
+    if std.hash.wyhash(body, MAGIC.to_u64()) != std.bytes.load_u64_le(b, at + 4) { return .None }
+    let texts: Vec<str> = []
+    let p: u64 = 12
+    for _ in 0..DIMS {
+        if p + 2 > len { return .None }
+        let n = std.bytes.load_u16_le(body, p).to_u64()
+        if p + 2 + n > len { return .None }
+        let text = std.text.from_utf8_slice(body[p + 2..p + 2 + n]) catch { std.Malformed { .. } => return .None }
+        texts.push(text)
+        p += 2 + n
+    }
+    .Some((Hit { ts: std.bytes.load_u32_le(body, 0), visitor: std.bytes.load_u64_le(body, 4), texts }, start + len))
+}
+
+// ---- packs ----
+
+priv fn put_u32s(mut out: std.bytes.Bytes, xs: [u32]) { for x in xs { out.push_u32_le(x) } }
+
+pub fn encode_pack(s: Store, from: Mark) -> std.bytes.Bytes {
+    let to = mark_of(s)
+    let out = std.bytes.Bytes.with_capacity(256 + (to.events - from.events) * 16 + (to.visits - from.visits) * 32)
+    out.push_u32_le(MAGIC)
+    out.push_u64_le(to.events - from.events)
+    out.push_u64_le(to.visits - from.visits)
+    out.push_u64_le(to.visitors - from.visitors)
+    for d in 0..DIMS { out.push_u64_le(to.dicts[d] - from.dicts[d]) }
+    for d in 0..DIMS {
+        for c in from.dicts[d]..to.dicts[d] {
+            let text = s.dicts[d].value(c)
+            out.push_u32_le(text.len.to_u32())
+            out.push_bytes(text)
+        }
+    }
+    for v in from.visitors..to.visitors { out.push_u64_le(s.visitor_hash[v]) }
+    put_u32s(mut out, s.visit_visitor.view_of()[from.visits..to.visits])
+    put_u32s(mut out, s.visit_entry.view_of()[from.visits..to.visits])
+    for d in 0..DIMS - SOURCE { put_u32s(mut out, s.visit_facts[d].view_of()[from.visits..to.visits]) }
+    put_u32s(mut out, s.ts.view_of()[from.events..to.events])
+    put_u32s(mut out, s.visit.view_of()[from.events..to.events])
+    put_u32s(mut out, s.page.view_of()[from.events..to.events])
+    put_u32s(mut out, s.event.view_of()[from.events..to.events])
+    let sum = std.hash.wyhash(out.view_of(), MAGIC.to_u64())
+    out.push_u64_le(sum)
+    out
+}
+
+priv fn take_u32s(mut into: Vec<u32>, b: [u8], at: u64, n: u64) -> u64 {
+    for i in 0..n { into.push(std.bytes.load_u32_le(b, at + i * 4)) }
+    at + n * 4
+}
+
+/// Adds a pack's rows to `s`. The checksum covers every byte, so the contents are trusted once it matches.
+pub fn decode_pack(mut s: Store, b: [u8], path: str) fails { Damaged } {
+    if b.len < 100 || std.bytes.load_u32_le(b, 0) != MAGIC { fail Damaged { path: path.clone(), why: "not a Bloodcount pack" } }
+    let end = b.len - 8
+    if std.hash.wyhash(b[0..end], MAGIC.to_u64()) != std.bytes.load_u64_le(b, end) {
+        fail Damaged { path: path.clone(), why: "checksum does not match" }
+    }
+    let events = std.bytes.load_u64_le(b, 4)
+    let visits = std.bytes.load_u64_le(b, 12)
+    let visitors = std.bytes.load_u64_le(b, 20)
+    let at: u64 = 28 + DIMS * 8
+    for d in 0..DIMS {
+        for _ in 0..std.bytes.load_u64_le(b, 28 + d * 8) {
+            let n = std.bytes.load_u32_le(b, at).to_u64()
+            let _ = s.dicts[d].intern(b[at + 4..at + 4 + n])
+            at += 4 + n
+        }
+    }
+    for _ in 0..visitors {
+        let h = std.bytes.load_u64_le(b, at)
+        s.visitor_ids.insert(h, s.visitor_hash.len().to_u32())
+        s.visitor_hash.push(h)
+        s.last_seen.push(0)
+        s.last_visit.push(0)
+        at += 8
+    }
+    at = take_u32s(mut s.visit_visitor, b, at, visits)
+    at = take_u32s(mut s.visit_entry, b, at, visits)
+    for d in 0..DIMS - SOURCE { at = take_u32s(mut s.visit_facts[d], b, at, visits) }
+    let first = s.ts.len()
+    at = take_u32s(mut s.ts, b, at, events)
+    at = take_u32s(mut s.visit, b, at, events)
+    at = take_u32s(mut s.page, b, at, events)
+    at = take_u32s(mut s.event, b, at, events)
+    for i in first..s.ts.len() {
+        let visit = s.visit[i]
+        let v = s.visit_visitor[visit.to_u64()].to_u64()
+        s.last_seen[v] = s.ts[i]
+        s.last_visit[v] = visit
+    }
+}
+
+// ---- opening and saving ----
+
+/// Reads a site back from `dir`, creating it if it is new.
+pub fn open_log(dir: str, seed: u64, pack_at: u64) -> (Store, Log) needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    std.sys.Fs.make_dir_all(dir)?
+    let store = Store.new(seed)
+    let seq: u64 = 0
+    while std.sys.Fs.exists(seg_path(dir, seq))? {
+        let path = seg_path(dir, seq)
+        let bytes = std.sys.Fs.read(path)?
+        decode_pack(mut store, bytes.view_of(), path)?
+        seq += 1
+    }
+    let packed = mark_of(store)
+    let good: u64 = 0
+    let logged: u64 = 0
+    let wal = wal_path(dir, seq)
+    if std.sys.Fs.exists(wal)? {
+        let bytes = std.sys.Fs.read(wal)?
+        while read_hit(bytes.view_of(), good) is .Some(found) {
+            let (hit, next) = found
+            store.add(hit)
+            good = next
+            logged += 1
+        }
+    }
+    // A crash can leave behind a log whose pack was already written.
+    if seq > 0 {
+        let old = wal_path(dir, seq - 1)
+        if std.sys.Fs.exists(old)? { std.sys.Fs.remove(old)? }
+    }
+    let log = Log {
+        dir: dir.clone(), seq, good, logged, pending: std.bytes.Bytes.new(), waiting: 0,
+        packed, pack_at,
+    }
+    (store, log)
+}
+
+/// Adds one event to memory and queues it for the next `save`.
+pub fn record(mut s: Store, mut log: Log, h: Hit) {
+    push_hit(mut log.pending, h)
+    log.waiting += 1
+    s.add(h)
+}
+
+/// Makes every event so far survive a power cut. If it fails, nothing is lost from memory and it can be retried.
+pub fn save(s: Store, mut log: Log) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // A failed pack leaves these counts alone, so the retry packs again. It must never go back to the log,
+    // because a half-finished pack may exist and hide it.
+    if log.logged + log.waiting >= log.pack_at { return pack(s, mut log)? }
+    if log.waiting == 0 { return }
+    let fd: std.os.Fd = std.sys.Fs.open(wal_path(log.dir, log.seq), .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    // Drops a record that a crash or a failed save cut short, which would hide everything after it.
+    std.sys.Fs.truncate(fd, log.good)?
+    std.sys.Fs.write_all(fd, log.pending.view_of())?
+    std.sys.Fs.sync(fd, .Stable)?
+    if log.good == 0 { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(log.dir))? }
+    log.good += log.pending.len()
+    log.logged += log.waiting
+    log.waiting = 0
+    log.pending.clear()
+}
+
+priv fn pack(s: Store, mut log: Log) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = encode_pack(s, log.packed)
+    std.sys.Fs.write_durable(seg_path(log.dir, log.seq), bytes.view_of(), .Stable)?
+    let old = wal_path(log.dir, log.seq)
+    log.packed = mark_of(s)
+    log.seq += 1
+    log.good = 0
+    log.logged = 0
+    log.waiting = 0
+    log.pending.clear()
+    // If this fails the next open removes it.
+    std.sys.Fs.remove(old) catch { std.sys.IoError { .. } => () }
+}
+
+pub fn Log.set_pack_at(mut log: Log, events: u64) { log.pack_at = events }

@@ -1,0 +1,118 @@
+namespace bloodcount
+
+const MAC: str = "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36\r\n"
+const LOCAL: str = "Host: localhost:4700\r\n"
+const JSON: str = "Content-Type: application/json\r\n"
+
+fn event(site: str, url: str) -> str {
+    std.json.encode(Event { site: site.clone(), url: url.clone(), referrer: "https://www.google.com/", zone: "Europe/London" })
+}
+
+fn body_text(r: http.Response) -> str {
+    match r.body {
+        .Text(t) => t.clone()
+        .Bytes(b) => std.text.from_utf8_slice(b.view_of()) catch { std.Malformed { .. } => "" }
+        _ => ""
+    }
+}
+
+bundle Fake = { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null }
+
+test "a page view travels from the script to the dashboard" {
+    provide { Fake } {
+        let shared = std.sync.Shared.new_mutex(open_state("/data", .None)?)
+        defer std.sync.Shared.release_mutex(move shared)
+        provide { App.Live(shared) } {
+            let made = http.call(.Post, "/api/sites", "$LOCAL$JSON", r#"{"name":"Mine","domain":"example.com"}"#)
+            assert made.status == 201
+            let info = std.json.decode<SiteInfo>(body_text(made))?
+            let sent = http.call(.Post, "/api/send", MAC, event(info.id, "https://example.com/pricing/?utm_campaign=x"))
+            assert sent.status == 202
+            assert sent.header("access-control-allow-origin") == .Some("*")
+            // Bots are accepted quietly and not counted.
+            assert http.call(.Post, "/api/send", "User-Agent: Googlebot/2.1\r\n", event(info.id, "https://example.com/")).status == 202
+            assert http.call(.Post, "/api/send", MAC, event("missing", "/")).status == 404
+            assert http.call(.Post, "/api/send", MAC, "{nope").status == 400
+
+            let got = std.sync.Shared.with_mutex(shared, { mut st =>
+                answer(st.sites[0].store, Ask { points: [0], to: std.u32.MAX, filters: [], limit: 5 })
+            })
+            assert got.totals == Totals { views: 1, visitors: 1, visits: 1, bounces: 1, seconds: 0 }
+            let firsts: Vec<str> = []
+            for d in 0..=ENTRY { firsts.push(if got.panels[d].is_empty() { "-" } else { got.panels[d][0].name.clone() }) }
+            assert firsts == ["/pricing", "-", "google.com", "x", "GB", "Chrome", "macOS", "Desktop", "/pricing"]
+
+            let asked = http.call(.Post, "/api/stats/${info.id}", LOCAL, r#"{"points":[0],"to":4000000000,"before":0,"filters":[{"by":"country","value":"GB"}]}"#)
+            assert asked.status == 200
+            assert body_text(asked).contains("\"views\":1")
+            assert std.sync.Shared.with_mutex(shared, { mut st => st.save_all() }).is_empty()
+        }
+        let again = open_state("/data", .None)?
+        assert again.sites.len() == 1 && again.sites[0].store.len() == 1
+    }
+}
+
+test "bad questions are refused, never a crash" {
+    provide { Fake } {
+        let state = open_state("/data", .None)?
+        let id = state.create("Mine", "")?.id
+        let shared = std.sync.Shared.new_mutex(move state)
+        defer std.sync.Shared.release_mutex(move shared)
+        provide { App.Live(shared) } {
+            for q in [
+                "", "{}", "[]", r#"{"points":[],"to":5,"before":0}"#, r#"{"points":[5,5],"to":9,"before":0}"#,
+                r#"{"points":[5],"to":4,"before":0}"#, r#"{"points":[5],"to":9,"before":6}"#, r#"{"points":[-1],"to":9,"before":0}"#,
+                r#"{"points":[1],"to":9,"before":0,"limit":201}"#, r#"{"points":[1],"to":99999999999,"before":0}"#,
+                r#"{"points":[1],"to":9,"before":0,"filters":[{"by":"nothing","value":""}]}"#,
+            ] { assert http.call(.Post, "/api/stats/$id", LOCAL, q).status == 400 }
+            assert http.call(.Post, "/api/stats/none", LOCAL, r#"{"points":[1],"to":9,"before":0}"#).status == 404
+            assert http.call(.Post, "/api/sites", LOCAL, r#"{"name":"x"}"#).status == 415
+            assert http.call(.Post, "/api/sites", "$LOCAL$JSON", r#"{"name":"  "}"#).status == 400
+            // Odd events must be stored or refused, not stop the server.
+            for url in ["", "://", "https://", "#", "?", "https://x/%ff%00", "a b", "https://e.com/?utm_source=%zz&&=&utm_campaign"] {
+                assert http.call(.Post, "/api/send", MAC, event(id, url)).status == 202
+            }
+        }
+    }
+}
+
+test "the dashboard needs the password, tracking does not" {
+    provide { Fake } {
+        let login = std.hash.blake3(std.enc.base64_str("admin:secret", .Standard))
+        let state = open_state("/data", .Some(login))?
+        let id = state.create("Mine", "")?.id
+        let shared = std.sync.Shared.new_mutex(move state)
+        defer std.sync.Shared.release_mutex(move shared)
+        provide { App.Live(shared) } {
+            for path in ["/", "/app.js", "/api/sites", "/api/live/$id"] {
+                assert http.call(.Get, path, LOCAL).status == 401
+                assert http.call(.Get, path, "Authorization: Basic YWRtaW46d3Jvbmc=\r\n").status == 401
+                assert http.call(.Get, path, "Authorization: Basic YWRtaW46c2VjcmV0\r\n").status == 200
+            }
+            assert http.call(.Delete, "/api/sites/$id", LOCAL).status == 401
+            assert http.call(.Get, "/script.js").status == 200
+            assert http.call(.Post, "/api/send", MAC, event(id, "/")).status == 202
+        }
+    }
+}
+
+test "without a password only this computer's own address is answered" {
+    provide { Fake } {
+        let shared = std.sync.Shared.new_mutex(open_state("/data", .None)?)
+        defer std.sync.Shared.release_mutex(move shared)
+        provide { App.Live(shared) } {
+            assert http.call(.Get, "/api/sites", LOCAL).status == 200
+            assert http.call(.Get, "/api/sites", "Host: evil.example\r\n").status == 403
+            assert http.call(.Get, "/api/sites", "Host: localhost.evil.example\r\n").status == 403
+        }
+    }
+}
+
+test "visitor numbers depend on every part and rotate" {
+    let k: [u8; 32] = [7; 32]
+    let a = visitor_id(k, 1_700_000_000, "s", "1.2.3.4", "ua")
+    assert a == visitor_id(k, 1_700_000_100, "s", "1.2.3.4", "ua")
+    assert a != visitor_id(k, 1_700_000_000, "t", "1.2.3.4", "ua")
+    assert a != visitor_id(k, 1_700_000_000, "s", "1.2.3.5", "ua")
+    assert a != visitor_id(k, 1_703_000_000, "s", "1.2.3.4", "ua")
+}

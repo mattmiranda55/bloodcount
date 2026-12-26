@@ -1,0 +1,104 @@
+/// One site's events as columns in memory. Facts that stay the same for a whole visit are stored once per visit.
+namespace bloodcount
+
+/// What the text columns describe, and the index of each one's `Dict`.
+pub const PAGE: u64 = 0
+pub const EVENT: u64 = 1
+pub const SOURCE: u64 = 2
+pub const CAMPAIGN: u64 = 3
+pub const COUNTRY: u64 = 4
+pub const BROWSER: u64 = 5
+pub const SYSTEM: u64 = 6
+pub const DEVICE: u64 = 7
+pub const DIMS: u64 = 8
+
+/// A visit ends after this many seconds without an event.
+pub const VISIT_GAP: u32 = 1800
+
+/// One event as it arrives, before anything is numbered.
+@derive(Eq, Show)
+pub struct Hit {
+    pub ts: u32,
+    /// Keyed hash of address and browser; never the address itself.
+    pub visitor: u64,
+    /// Indexed by `PAGE` to `DEVICE`. An empty `EVENT` is a page view.
+    pub texts: Vec<str>,
+}
+
+pub struct Store {
+    pub dicts: Vec<Dict>,
+    /// One entry per event, in time order.
+    pub ts: Vec<u32>,
+    pub visit: Vec<u32>,
+    pub page: Vec<u32>,
+    pub event: Vec<u32>,
+    /// One entry per visit.
+    pub visit_visitor: Vec<u32>,
+    pub visit_entry: Vec<u32>,
+    /// `visit_facts[d - SOURCE]` holds dimension `d`.
+    pub visit_facts: Vec<Vec<u32>>,
+    /// One entry per visitor.
+    pub visitor_hash: Vec<u64>,
+    last_seen: Vec<u32>,
+    last_visit: Vec<u32>,
+    visitor_ids: Map<u64, u32>,
+}
+
+pub fn Store.new(seed: u64) -> Store {
+    let dicts: Vec<Dict> = []
+    let facts: Vec<Vec<u32>> = []
+    for d in 0..DIMS {
+        dicts.push(Dict.new(seed))
+        if d >= SOURCE { facts.push([]) }
+    }
+    Store {
+        dicts, ts: [], visit: [], page: [], event: [],
+        visit_visitor: [], visit_entry: [], visit_facts: facts,
+        visitor_hash: [], last_seen: [], last_visit: [], visitor_ids: Map.new(),
+    }
+}
+
+@inline
+pub fn Store.len(s: Store) -> u64 { s.ts.len() }
+
+/// Adds one event. The same events in the same order always build the same store.
+pub fn Store.add(mut s: Store, h: Hit) {
+    // Time never runs backwards here, so a range of time is always a range of rows.
+    let n = s.ts.len()
+    let ts = if n > 0 && s.ts[n - 1] > h.ts { s.ts[n - 1] } else { h.ts }
+    let page = s.dicts[PAGE].intern(h.texts[PAGE])
+    let event = s.dicts[EVENT].intern(h.texts[EVENT])
+
+    let known = s.visitor_ids.lookup(h.visitor)
+    let visitor = known ?? s.visitor_hash.len().to_u32()
+    if known.is_none() {
+        s.visitor_ids.insert(h.visitor, visitor)
+        s.visitor_hash.push(h.visitor)
+        s.last_seen.push(0)
+        s.last_visit.push(0)
+    }
+    let v = visitor.to_u64()
+    if known.is_none() || ts - s.last_seen[v] > VISIT_GAP {
+        s.last_visit[v] = s.visit_visitor.len().to_u32()
+        s.visit_visitor.push(visitor)
+        s.visit_entry.push(page)
+        for d in SOURCE..DIMS {
+            let code = s.dicts[d].intern(h.texts[d])
+            s.visit_facts[d - SOURCE].push(code)
+        }
+    }
+    s.last_seen[v] = ts
+    s.ts.push(ts)
+    s.visit.push(s.last_visit[v])
+    s.page.push(page)
+    s.event.push(event)
+}
+
+/// The first row at or after `ts`.
+pub fn Store.row_at(s: Store, ts: u32) -> u64 {
+    loop (lo: u64 = 0, hi: u64 = s.ts.len()) {
+        if lo >= hi { break lo }
+        let mid = lo + (hi - lo) / 2
+        if s.ts[mid] < ts { continue(mid + 1, hi) } else { continue(lo, mid) }
+    }
+}

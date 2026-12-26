@@ -1,0 +1,43 @@
+/// Works out browser, system and device from a user agent, and spots automated traffic.
+namespace bloodcount
+
+@derive(Eq, Show)
+pub struct Agent { pub browser: str, pub system: str, pub device: str }
+
+/// The first rule whose text appears wins, so names that imitate others come first.
+priv fn first_match(ua: str, rules: [(str, str)]) -> str {
+    for (needle, name) in rules {
+        if ua.contains(needle) { return name.clone() }
+    }
+    ""
+}
+
+pub fn read_agent(ua: str) -> Agent {
+    let browser = first_match(ua, [
+        ("Edg", "Edge"), ("OPR/", "Opera"), ("Opera", "Opera"), ("SamsungBrowser", "Samsung Internet"),
+        ("Vivaldi", "Vivaldi"), ("DuckDuckGo", "DuckDuckGo"), ("YaBrowser", "Yandex"), ("FxiOS", "Firefox"),
+        ("Firefox", "Firefox"), ("CriOS", "Chrome"), ("GSA/", "Google app"), ("Instagram", "Instagram"),
+        ("FBAN", "Facebook"), ("FBAV", "Facebook"), ("Chrome", "Chrome"), ("Safari", "Safari"),
+    ])
+    let system = first_match(ua, [
+        ("Windows", "Windows"), ("iPhone", "iOS"), ("iPad", "iPadOS"), ("Android", "Android"),
+        ("Mac OS X", "macOS"), ("CrOS", "ChromeOS"), ("Linux", "Linux"),
+    ])
+    // Android tablets leave out "Mobile"; phones include it.
+    let tablet = ua.contains("iPad") || ua.contains("Tablet") || (ua.contains("Android") && !ua.contains("Mobile"))
+    let device = if tablet { "Tablet" } else if ua.contains("Mobi") { "Mobile" } else { "Desktop" }
+    Agent { browser, system, device }
+}
+
+pub fn is_bot(ua: str) -> bool {
+    if ua.is_empty() { return true }
+    let low = std.text.ascii_lower_str(ua)
+    for sign in [
+        "bot", "crawl", "spider", "slurp", "headless", "lighthouse", "pagespeed", "preview", "facebookexternalhit",
+        "curl/", "wget/", "python", "java/", "go-http", "node-fetch", "axios", "phantomjs", "puppeteer", "selenium",
+        "monitor", "uptime", "pingdom", "scrapy", "httpclient", "okhttp",
+    ] {
+        if low.contains(sign) { return true }
+    }
+    false
+}

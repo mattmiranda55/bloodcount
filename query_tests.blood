@@ -1,0 +1,176 @@
+namespace bloodcount
+
+/// Scrambled but repeatable traffic, with enough overlap for visits to span chart points.
+fn traffic(seed: u64, n: u64) -> Store {
+    let s = Store.new(seed)
+    let x = seed * 2 + 1
+    let ts: u32 = 1_700_000_000
+    for _ in 0..n {
+        x = std.hash.wymix(x, 0x9E3779B97F4A7C15) | 1
+        ts += (x % 900).to_u32()
+        let who = (x >> 12) % 23
+        s.add(Hit {
+            ts, visitor: who + 1,
+            texts: [
+                "/p${(x >> 20) % 9}", if (x >> 28) % 5 == 0 { "e${(x >> 32) % 3}" } else { "" }, "s${(x >> 36) % 4}",
+                if who % 3 == 0 { "" } else { "c${who % 3}" }, "C${who % 5}", "b${who % 2}", "o${who % 4}", "d${who % 3}",
+            ],
+        })
+    }
+    s
+}
+
+/// The text of dimension `d` for row `i`, found the slow and obvious way.
+fn text_at(s: Store, d: u64, i: u64) -> str {
+    let visit = s.visit[i].to_u64()
+    if d == PAGE { s.dicts[PAGE].text(s.page[i].to_u64()) }
+    else if d == EVENT { s.dicts[EVENT].text(s.event[i].to_u64()) }
+    else if d == ENTRY { s.dicts[PAGE].text(s.visit_entry[visit].to_u64()) }
+    else { s.dicts[d].text(s.visit_facts[d - SOURCE][visit].to_u64()) }
+}
+
+/// Rows in range whose visit passes every filter.
+fn matching(s: Store, from: u32, to: u32, filters: [Filter]) -> Vec<u64> {
+    let rows: Vec<u64> = []
+    for i in 0..s.len() {
+        if s.ts[i] < from || s.ts[i] >= to { continue }
+        let all = true
+        for f in filters {
+            let any = false
+            for j in 0..s.len() {
+                if s.visit[j] != s.visit[i] || s.ts[j] < from || s.ts[j] >= to { continue }
+                if f.dim == PAGE && s.event[j] != 0 { continue }
+                if text_at(s, f.dim, j) == f.value { any = true }
+            }
+            if !any { all = false }
+        }
+        if all { rows.push(i) }
+    }
+    rows
+}
+
+fn slow_totals(s: Store, rows: [u64]) -> Totals {
+    let t = Totals {}
+    let visits: Map<u32, (u32, u32, u64)> = Map.new()
+    let people: Set<u32> = Set.new()
+    for i in rows {
+        if s.event[i] == 0 { t.views += 1 }
+        let _ = people.insert(s.visit_visitor[s.visit[i].to_u64()])
+        let (first, _, n) = visits.lookup(s.visit[i]) ?? (s.ts[i], s.ts[i], 0)
+        visits.insert(s.visit[i], (first, s.ts[i], n + 1))
+    }
+    t.visits = visits.len()
+    t.visitors = people.len()
+    for v in visits.keys_view() {
+        let (first, last, n) = visits.lookup(v) ?? (0, 0, 0)
+        t.seconds += (last - first).to_u64()
+        if n == 1 { t.bounces += 1 }
+    }
+    t
+}
+
+fn slow_panel(s: Store, rows: [u64], d: u64) -> Map<str, (u64, u64)> {
+    let units: Set<(str, u64)> = Set.new()
+    let people: Set<(str, u32)> = Set.new()
+    let out: Map<str, (u64, u64)> = Map.new()
+    for i in rows {
+        let name = text_at(s, d, i)
+        if d == PAGE && s.event[i] != 0 { continue }
+        if (d == EVENT || d == CAMPAIGN) && name.is_empty() { continue }
+        let unit = if d <= EVENT { i } else { s.visit[i].to_u64() }
+        let (n, who) = out.lookup(name) ?? (0, 0)
+        let more = if units.insert((name.clone(), unit)) { 1u64 } else { 0 }
+        let new_person = if people.insert((name.clone(), s.visit_visitor[s.visit[i].to_u64()])) { 1u64 } else { 0 }
+        out.insert(name, (n + more, who + new_person))
+    }
+    out
+}
+
+test "every number matches a slow and obvious recount" (seed: u64) {
+    let s = traffic(seed + 1, 260)
+    let from = s.ts[40] + 7
+    let to = s.ts[220] + 3
+    let points: Vec<u32> = []
+    for k in 0..6 { points.push(from + (to - from) / 6 * k.to_u32()) }
+    let sets: Vec<Vec<Filter>> = [
+        [], [Filter { dim: PAGE, value: "/p3" }], [Filter { dim: EVENT, value: "e1" }], [Filter { dim: SOURCE, value: "s2" }],
+        [Filter { dim: ENTRY, value: "/p1" }], [Filter { dim: COUNTRY, value: "C2" }, Filter { dim: PAGE, value: "/p4" }],
+        [Filter { dim: DEVICE, value: "nothing" }],
+    ]
+    for filters in sets {
+        let rows = matching(s, from, to, filters.view_of())
+        let got = answer(s, Ask { points: points.clone(), to, filters: filters.clone(), limit: 50 })
+        assert got.totals == slow_totals(s, rows.view_of())
+        assert got.totals == headline(s, from, to, filters.view_of())
+        for p in 0..points.len() {
+            let end = if p + 1 < points.len() { points[p + 1] } else { to }
+            let inside: Vec<u64> = rows.filter { i => s.ts[i] >= points[p] && s.ts[i] < end }
+            let want = slow_totals(s, inside.view_of())
+            assert got.points[p] == Point { at: points[p], views: want.views, visitors: want.visitors }
+        }
+        for d in 0..=ENTRY {
+            let want = slow_panel(s, rows.view_of(), d)
+            assert got.panels[d].len() == want.len()
+            for k in 0..got.panels[d].len() {
+                let row = got.panels[d][k].clone()
+                assert want.lookup(row.name) == .Some((row.count, row.visitors))
+                assert k == 0 || got.panels[d][k - 1].count >= row.count
+            }
+        }
+    }
+}
+
+test "panels keep only the leaders" {
+    let s = traffic(3, 200)
+    let ask = Ask { points: [s.ts[0]], to: std.u32.MAX, filters: [], limit: 50 }
+    let all = answer(s, ask)
+    ask.limit = 3
+    let few = answer(s, ask)
+    for d in 0..=ENTRY {
+        assert few.panels[d].len() == std.num.min(3u64, all.panels[d].len())
+        for k in 0..few.panels[d].len() { assert few.panels[d][k] == all.panels[d][k] }
+    }
+}
+
+test "an empty site and an empty range answer zero" {
+    let none = Ask { points: [0], to: 10, filters: [Filter { dim: PAGE, value: "/" }], limit: 5 }
+    assert answer(Store.new(1), none).totals == Totals {}
+    assert answer(traffic(1, 20), none).totals == Totals {}
+    assert live(Store.new(1), 0).visitors == 0
+}
+
+test "live counts each recent visitor once, on their latest page" {
+    let s = traffic(5, 120)
+    let from = s.ts[90]
+    let rows = matching(s, from, std.u32.MAX, [])
+    let got = live(s, from)
+    assert got.visitors == slow_totals(s, rows.view_of()).visitors
+    let sum: u64 = 0
+    for r in got.pages { sum += r.count }
+    assert sum == got.visitors
+}
+
+test "addresses are split and tidied" {
+    assert read_link("https://www.Example.com/Pricing/?a=1#top") == Link { host: "example.com", path: "/Pricing", query: "a=1" }
+    assert read_link("https://example.com") == Link { host: "example.com", path: "/", query: "" }
+    assert read_link("/a/b") == Link { host: "", path: "/a/b", query: "" }
+    assert read_link("").path == "/"
+    assert read_link("https://e.com/go?to=https://x.com/y") == Link { host: "e.com", path: "/go", query: "to=https://x.com/y" }
+    assert query_value("utm_source=news&utm_campaign=spring%20sale", "utm_campaign") == "spring sale"
+    let long = ""
+    for _ in 0..400 { long.push("é") }
+    assert clip(long).len() == 500
+}
+
+test "browsers, systems, devices and bots are recognised" {
+    let mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
+    let phone = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1"
+    let edge = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0"
+    let tab = "Mozilla/5.0 (Linux; Android 14; SM-X910) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
+    assert read_agent(mac) == Agent { browser: "Chrome", system: "macOS", device: "Desktop" }
+    assert read_agent(phone) == Agent { browser: "Safari", system: "iOS", device: "Mobile" }
+    assert read_agent(edge) == Agent { browser: "Edge", system: "Windows", device: "Desktop" }
+    assert read_agent(tab) == Agent { browser: "Chrome", system: "Android", device: "Tablet" }
+    assert !is_bot(mac) && !is_bot(phone)
+    assert is_bot("Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)") && is_bot("")
+}

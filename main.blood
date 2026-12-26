@@ -1,0 +1,151 @@
+/// Bloodcount: web analytics in one program.
+namespace bloodcount
+
+const HELP: str = """
+bloodcount: web analytics in one program
+
+  bloodcount serve [--port 4700] [--data DIR] [--public]
+      Runs the server. Without --public only this computer can connect.
+      Set BLOODCOUNT_PASSWORD to require a login (user name: admin). --public needs it.
+  bloodcount demo [--events 200000] [--days 90] [--pages 400] [--data DIR]
+      Adds a site filled with made-up traffic. Stop the server first.
+  bloodcount export SITE_ID FILE.csv [--data DIR]
+      Writes a site's events to a CSV file. Stop the server first.
+
+Data is kept in ./bloodcount-data unless --data says otherwise.
+"""
+
+struct Usage { why: str }
+
+priv fn option(args: [str], name: str, fallback: str) -> str fails { Usage } {
+    for i in 0..args.len {
+        if args[i] != name { continue }
+        if i + 1 == args.len { fail Usage { why: "$name needs a value" } }
+        return args[i + 1].clone()
+    }
+    fallback.clone()
+}
+
+priv fn number(args: [str], name: str, fallback: u64) -> u64 fails { Usage } {
+    std.num.parse_u64(option(args, name, "$fallback")?) catch { _ => fail Usage { why: "$name needs a whole number" } }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run(std.os.args().view_of())?; 0 } catch {
+            Usage { why } => { std.sys.Stdio.eprintln("bloodcount: $why\n\n$HELP"); 2 }
+            Damaged { path, why } => { std.sys.Stdio.eprintln("bloodcount: $path is damaged: $why"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("bloodcount: $path: ${std.text.show(kind)}"); 1 }
+            _ => { std.sys.Stdio.eprintln("bloodcount: two routes clash"); 1 }
+        }
+    }
+}
+
+priv fn run(args: [str]) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals
+} fails { Usage, Damaged, std.sys.IoError, http.RouteConflict } {
+    let verb = if args.len == 0 { "help" } else { args[0].clone() }
+    if verb != "serve" && verb != "demo" && verb != "export" { return std.sys.Stdio.write_out(HELP)? }
+    let dir = option(args, "--data", "bloodcount-data")?
+    std.sys.Fs.make_dir_all(dir)?
+    // Two programs writing the same logs would corrupt them.
+    let .Some(lock) = std.sys.Fs.try_lock_path(std.path.join(dir, "data"))? else {
+        fail Usage { why: "$dir is in use by another bloodcount" }
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    if verb == "serve" { serve(args, dir)? }
+    else if verb == "demo" { demo(args, dir)? }
+    else { export(args, dir)? }
+}
+
+priv fn serve(args: [str], dir: str) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals
+} fails { Usage, Damaged, std.sys.IoError, http.RouteConflict } {
+    let port = number(args, "--port", 4700)?
+    if port == 0 || port > 65_535 { fail Usage { why: "--port must be 1 to 65535" } }
+    let password = std.sys.Env.var("BLOODCOUNT_PASSWORD") ?? ""
+    let public = false
+    for a in args {
+        if a == "--public" { public = true }
+    }
+    if public && password.is_empty() { fail Usage { why: "--public needs BLOODCOUNT_PASSWORD to be set" } }
+    let login: Option<[u8; 32]> = if password.is_empty() { .None } else {
+        .Some(std.hash.blake3(std.enc.base64_str("admin:$password", .Standard)))
+    }
+    let began = std.sys.Clock.now()
+    let state = open_state(dir, login)?
+    let total: u64 = 0
+    for s in state.sites { total += s.store.len() }
+    let ms = (std.sys.Clock.now() - began) / 1_000_000
+    std.sys.Stdio.eprintln("bloodcount: ${state.sites.len()} sites, $total events, ready in $ms ms")
+
+    let shared = std.sync.Shared.new_mutex(move state)
+    defer std.sync.Shared.release_mutex(move shared)
+    let listener = http.listen_on(if public { http.ANY_ADDR } else { http.LOOPBACK }, port.to_u16())?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    std.sys.Stdio.eprintln("bloodcount: open http://localhost:$port")
+    provide { App.Live(shared) } {
+        // New events are written and synced together a few times a second, so a power cut loses at most that much.
+        http.serve_on_signals(listener, signals, http.ServeOptions { tick_ms: .Some(200) }, { _ =>
+            for p in std.sync.Shared.with_mutex(shared, { mut st => st.save_all() }) { std.sys.Stdio.eprintln("bloodcount: $p") }
+            .Continue
+        })?
+    }
+    for p in std.sync.Shared.with_mutex(shared, { mut st => st.save_all() }) { std.sys.Stdio.eprintln("bloodcount: $p") }
+}
+
+priv fn demo(args: [str], dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Usage, Damaged, std.sys.IoError } {
+    let events = number(args, "--events", 200_000)?
+    let days = number(args, "--days", 90)?
+    let pages = number(args, "--pages", 400)?
+    if days == 0 || days > 3650 || pages == 0 || events > 200_000_000 { fail Usage { why: "those numbers are out of range" } }
+    let state = open_state(dir, .None)?
+    let info = state.create("Demo (made-up traffic)", "demo.example")?
+    let at = state.sites.len() - 1
+    state.sites[at].log.set_pack_at(PACK_AT * 5)
+    fill(mut state.sites[at], events, days, seconds_now(), pages)?
+    std.sys.Stdio.eprintln("bloodcount: added site ${info.id} with $events events")
+}
+
+priv fn export(args: [str], dir: str) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Usage, Damaged, std.sys.IoError } {
+    if args.len < 3 { fail Usage { why: "export needs a site id and a file" } }
+    let state = open_state(dir, .None)?
+    let .Some(at) = state.find(args[1]) else { fail Usage { why: "no site ${args[1]}" } }
+    let s = state.sites[at].store
+    let fd: std.os.Fd = std.sys.Fs.open(args[2], .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.with_capacity(1 << 20)
+    out.push_str("ts,visit,visitor,page,event,source,campaign,country,browser,system,device,entry\n")
+    for i in 0..s.len() {
+        let v = s.visit[i].to_u64()
+        out.push_u64(s.ts[i].to_u64())
+        out.push_byte(',')
+        out.push_u64(v)
+        out.push_byte(',')
+        out.push_u64(s.visit_visitor[v].to_u64())
+        push_cell(mut out, s.dicts[PAGE].value(s.page[i].to_u64()))
+        push_cell(mut out, s.dicts[EVENT].value(s.event[i].to_u64()))
+        for d in SOURCE..DIMS { push_cell(mut out, s.dicts[d].value(s.visit_facts[d - SOURCE][v].to_u64())) }
+        push_cell(mut out, s.dicts[PAGE].value(s.visit_entry[v].to_u64()))
+        out.push_byte('\n')
+        if out.len() > 1_000_000 {
+            std.sys.Fs.write_all(fd, out.view_of())?
+            out.clear()
+        }
+    }
+    std.sys.Fs.write_all(fd, out.view_of())?
+    std.sys.Stdio.eprintln("bloodcount: wrote ${s.len()} events to ${args[2]}")
+}
+
+/// Visitors choose these values, so a leading `=` or similar is defused before a spreadsheet can run it.
+priv fn push_cell(mut out: std.bytes.Bytes, text: [u8]) {
+    out.push_str(",\"")
+    if text.len > 0 && (text[0] == '=' || text[0] == '+' || text[0] == '-' || text[0] == '@') { out.push_byte('\'') }
+    for b in text {
+        if b == '"' { out.push_byte('"') }
+        out.push_byte(b)
+    }
+    out.push_byte('"')
+}

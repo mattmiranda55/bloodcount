@@ -1,0 +1,15 @@
+/// Bloodcount: web analytics in one program. It collects events, stores them and serves the dashboard.
+Package {
+    name: "bloodcount"
+    entry: "bloodcount.main"
+    toolchain: "0.0.24"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

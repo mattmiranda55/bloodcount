@@ -1,0 +1,44 @@
+/// Pulls the useful parts out of page addresses.
+namespace bloodcount
+
+pub const MAX_TEXT: u64 = 500
+
+@derive(Eq, Show)
+pub struct Link { pub host: str, pub path: str, pub query: str }
+
+/// Cuts `s` to at most `MAX_TEXT` bytes without splitting a character.
+pub fn clip(s: str) -> str {
+    if s.len() <= MAX_TEXT { return s.clone() }
+    s[0..s.floor_char_boundary(MAX_TEXT)].clone()
+}
+
+priv fn cut_at(s: str, needle: str) -> (str, str) {
+    let at = s.find(needle) catch { std.NotFound { .. } => return (s.clone(), "") }
+    (s[0..at].clone(), s[at + needle.len()..s.len()].clone())
+}
+
+priv fn lowered(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { out.push_byte(std.text.ascii_lower(s.byte(i))) }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Splits `https://www.example.com/pricing/?a=1#top` into host `example.com`, path `/pricing` and query `a=1`.
+pub fn read_link(raw: str) -> Link {
+    let (whole, _) = cut_at(raw, "#")
+    let (before, query) = cut_at(whole, "?")
+    let absolute = before.contains("://") && !before.starts_with("/")
+    let rest = if absolute { cut_at(before, "://").1.clone() } else { before.clone() }
+    let slash = if absolute { rest.find("/") catch { std.NotFound { .. } => rest.len() } } else { 0 }
+    let host = lowered(rest[0..slash])
+    let path = rest[slash..rest.len()].clone()
+    if host.starts_with("www.") { host = host[4..host.len()].clone() }
+    while path.len() > 1 && path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    if !path.starts_with("/") { path = "/$path" }
+    Link { host: clip(host), path: clip(path), query }
+}
+
+/// The first value of `key` in a query string, decoded.
+pub fn query_value(query: str, key: str) -> str {
+    clip(http.Form.get_cloned(http.Form.parse(query), key) ?? "")
+}

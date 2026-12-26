@@ -1,0 +1,75 @@
+/// Text stored once per distinct value and referred to by number. Number 0 is always "".
+namespace bloodcount
+
+pub struct Dict {
+    /// Every distinct value, back to back.
+    bytes: std.bytes.Bytes,
+    /// Value `c` is `bytes[starts[c]..starts[c + 1]]`.
+    starts: Vec<u64>,
+    hashes: Vec<u64>,
+    /// Open addressing: code + 1, or 0 for empty.
+    slots: Vec<u32>,
+    /// Secret per process, because visitors choose the text and could otherwise force collisions.
+    seed: u64,
+}
+
+pub fn Dict.new(seed: u64) -> Dict {
+    let d = Dict { bytes: std.bytes.Bytes.new(), starts: [0], hashes: [], slots: Vec.filled(64, 0), seed }
+    let _ = d.intern("")
+    d
+}
+
+@inline
+pub fn Dict.len(d: Dict) -> u64 { d.hashes.len() }
+
+@inline
+pub fn Dict.value(d: Dict, code: u64) -> [u8] from { d } {
+    d.bytes.view_of()[d.starts[code]..d.starts[code + 1]]
+}
+
+pub fn Dict.text(d: Dict, code: u64) -> str {
+    std.text.from_utf8_slice(d.value(code)) catch { std.Malformed { .. } => "?" }
+}
+
+priv fn grow(mut d: Dict) {
+    let size = d.slots.len() * 2
+    let slots: Vec<u32> = Vec.filled(size, 0)
+    for c in 0..d.hashes.len() {
+        let at = d.hashes[c] & (size - 1)
+        while slots[at] != 0 { at = (at + 1) & (size - 1) }
+        slots[at] = (c + 1).to_u32()
+    }
+    d.slots = slots
+}
+
+/// Returns the number for `s` if it has been seen.
+pub fn Dict.lookup(d: Dict, s: [u8]) -> Option<u32> {
+    let h = std.hash.wyhash(s, d.seed)
+    let mask = d.slots.len() - 1
+    let at = h & mask
+    while d.slots[at] != 0 {
+        let c = d.slots[at].to_u64() - 1
+        if d.hashes[c] == h && std.slice.eq(d.value(c), s) { return .Some(c.to_u32()) }
+        at = (at + 1) & mask
+    }
+    .None
+}
+
+/// Returns the number for `s`, adding it if it is new.
+pub fn Dict.intern(mut d: Dict, s: [u8]) -> u32 {
+    let h = std.hash.wyhash(s, d.seed)
+    let mask = d.slots.len() - 1
+    let at = h & mask
+    while d.slots[at] != 0 {
+        let c = d.slots[at].to_u64() - 1
+        if d.hashes[c] == h && std.slice.eq(d.value(c), s) { return c.to_u32() }
+        at = (at + 1) & mask
+    }
+    let code = d.hashes.len()
+    d.slots[at] = (code + 1).to_u32()
+    d.hashes.push(h)
+    d.bytes.push_bytes(s)
+    d.starts.push(d.bytes.len())
+    if d.hashes.len() * 2 > d.slots.len() { grow(mut d) }
+    code.to_u32()
+}
