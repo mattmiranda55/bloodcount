@@ -38,18 +38,19 @@ priv fn page_text(n: u64) -> str {
 pub fn fill(mut site: Site, events: u64, days: u64, now: u32, page_count: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let d = Dice { x: 42 }
     let begin = now.to_u64() - days * DAY
-    // Seconds per event, in thousandths, before the daily rhythm speeds it up or slows it down.
-    let pace = days * DAY * 1000 / std.num.max(events, 1u64)
+    // Time per event before the daily and weekly rhythm changes it. The rhythm shortens it by 1.1275 on average, so
+    // this undoes that and the last event lands close to `now`. Kept in microseconds so rounding doesn't add up.
+    let pace = days * DAY * 1_127_500 / std.num.max(events, 1u64)
     let clock: u64 = 0
     let open: Vec<Hit> = []
     let next: u64 = 0
     for i in 0..events {
-        let at = begin + clock / 1000
+        let at = begin + clock / 1_000_000
         let hour = at / 3600 % 24
         let quiet = if hour < 6 { 260u64 } else if hour < 9 || hour > 20 { 110 } else { 62 }
         let weekend = (at / DAY + 4) % 7 % 6 == 0
         clock += pace * quiet / 100 * (if weekend { 14 } else { 9 }) / 10
-        if begin + clock / 1000 > now.to_u64() { clock = (now.to_u64() - begin) * 1000 }
+        if begin + clock / 1_000_000 > now.to_u64() { clock = (now.to_u64() - begin) * 1_000_000 }
         let k = d.roll(400)
         if open.len() < 400 || d.roll(100) < 34 {
             // About a third of visits are from someone who has been before.
@@ -69,7 +70,7 @@ pub fn fill(mut site: Site, events: u64, days: u64, now: u32, page_count: u64) n
         let special = d.roll(100) < 4
         if !special || open[k].texts[PAGE].is_empty() { open[k].texts[PAGE] = page_text(d.lean(page_count)) }
         open[k].texts[EVENT] = if special { EVENTS[d.lean(4)].clone() } else { "" }
-        open[k].ts = (begin + clock / 1000).to_u32()
+        open[k].ts = (begin + clock / 1_000_000).to_u32()
         site.record(open[k])
         if site.log.waiting >= PACK_AT * 5 { site.save()? }
     }

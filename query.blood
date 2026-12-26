@@ -223,7 +223,8 @@ pub fn answer(s: Store, ask: Ask) -> Answer {
         }
         let best = leaders(counts.view_of(), ask.limit, d == CAMPAIGN)
         panels.push(rows_of(s.dicts[names], best.view_of()))
-        count_visitors(s, span, seen.view_of(), codes, best.view_of(), mut panels[d])
+        let place = places(s.dicts[names].len(), best.view_of())
+        count_visitors(s, span, seen.view_of(), codes, place.view_of(), best.view_of(), mut panels[d])
     }
     Answer { totals, points, panels }
 }
@@ -260,18 +261,14 @@ priv fn add_visitors(
 }
 
 /// Fills in distinct visitors for a panel whose value is fixed per visit.
-priv fn count_visitors(s: Store, span: Span, seen: [Seen], codes: [u32], best: [(u32, u32)], mut rows: Vec<Row>) {
+priv fn count_visitors(s: Store, span: Span, seen: [Seen], codes: [u32], place: [u8], best: [(u32, u32)], mut rows: Vec<Row>) {
     let people = s.visitor_hash.len()
     let once = Once.new(people * best.len)
-    // `best` is short, and most visits belong to its first few entries.
     for v in 0..span.visits {
         if seen[v].rows == 0 { continue }
-        let code = codes[span.base + v]
-        for k in 0..best.len {
-            if best[k].0 != code { continue }
-            if once.first(people * k + s.visit_visitor[span.base + v].to_u64()) { rows[k].visitors += 1 }
-            break
-        }
+        let k = place[codes[span.base + v].to_u64()].to_u64()
+        if k == 255 { continue }
+        if once.first(people * k + s.visit_visitor[span.base + v].to_u64()) { rows[k].visitors += 1 }
     }
 }
 
