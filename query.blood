@@ -2,6 +2,10 @@
 ///
 /// Rows are in time order, so a range of time is a range of rows and each point on the chart is a smaller range
 /// inside it. Visits and visitors are numbered from 0, so counting distinct ones is an array lookup, not a hash.
+///
+/// Work is cut into chunks that run on every core. A chunk of rows first reports what each visit did in it. Chunks of
+/// visits then add those reports up, which gives the totals and the leading names. A last pass counts distinct
+/// visitors for just those names, sharing one set of bits between cores.
 namespace bloodcount
 
 /// Also a panel, but its names come from the `PAGE` dictionary.
@@ -46,56 +50,64 @@ pub struct Answer {
     pub panels: Vec<Vec<Row>> = [],
 }
 
-/// What one visit did inside the range.
+/// How many rows and visits go in a chunk. Tests use tiny ones, so that visits straddle many.
+@derive(Copy)
+pub struct Grain { pub rows: u64, pub visits: u64 }
+
+pub const GRAIN: Grain = Grain { rows: 262_144, visits: 131_072 }
+
+/// Marks a name that isn't among the leaders.
+const NO_PLACE: u8 = 255
+
+/// What one visit did inside some rows.
 @derive(Copy)
 struct Seen { rows: u32 = 0, first: u32 = 0, last: u32 = 0, point: u32 = 0 }
 
 /// Row range and the visits it can touch.
 @derive(Copy)
-struct Span { lo: u64, hi: u64, base: u64, visits: u64 }
+struct Span { lo: u64, hi: u64, base: u64, visits: u64, grain: Grain }
 
-priv fn span_of(s: Store, from: u32, to: u32) -> Span {
-    let lo = s.row_at(from)
-    let hi = std.num.max(lo, s.row_at(to))
-    let least: u32 = std.u32.MAX
-    let most: u32 = 0
-    for v in s.visit.view_of()[lo..hi] {
-        if v < least { least = v }
-        if v > most { most = v }
+/// Cuts `lo..hi` into pieces of about `size`.
+priv fn chunks(lo: u64, hi: u64, size: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at = lo
+    while at < hi {
+        let end = std.num.min(hi, at + size)
+        out.push((at, end))
+        at = end
     }
-    if lo == hi { Span { lo, hi, base: 0, visits: 0 } }
-    else { Span { lo, hi, base: least.to_u64(), visits: (most - least).to_u64() + 1 } }
+    out
 }
 
-/// Marks the visits that pass every filter, or returns `None` if there are no filters.
-priv fn chosen(s: Store, span: Span, filters: [Filter]) -> Option<Vec<u8>> {
-    if filters.len == 0 { return .None }
-    let keep: Vec<u8> = Vec.filled(span.visits, 1)
-    for f in filters {
-        let names = if f.dim == ENTRY { PAGE } else { f.dim }
-        let .Some(want) = s.dicts[names].lookup(f.value) else { return .Some(Vec.filled(span.visits, 0)) }
-        if f.dim == PAGE || f.dim == EVENT {
-            let hit: Vec<u8> = Vec.filled(span.visits, 0)
-            for i in span.lo..span.hi {
-                // A page only counts as viewed by a page view, not by an event fired on it.
-                let same = if f.dim == PAGE { s.page[i] == want && s.event[i] == 0 } else { s.event[i] == want }
-                if same { hit[s.visit[i].to_u64() - span.base] = 1 }
-            }
-            for v in 0..span.visits { keep[v] &= hit[v] }
-        } else {
-            let codes = if f.dim == ENTRY { s.visit_entry.view_of() } else { s.visit_facts[f.dim - SOURCE].view_of() }
-            for v in 0..span.visits {
-                if codes[span.base + v] != want { keep[v] = 0 }
-            }
-        }
-    }
-    .Some(keep)
+/// A set of numbers that every core can add to at once.
+struct Shared64 { words: Vec<std.sync.Atomic<u64>> }
+
+priv fn Shared64.new(size: u64) -> Shared64 {
+    let words: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(size / 64 + 1)
+    for _ in 0..size / 64 + 1 { words.push(std.sync.Atomic.new(0u64)) }
+    Shared64 { words }
 }
 
-/// Counts distinct visitors by remembering which have been seen.
+/// Adds `at`, and says whether it was new.
+@inline
+priv fn Shared64.first(b: Shared64, at: u64) -> bool {
+    let bit = 1u64 << (at & 63)
+    // Most are already there, and a read is far cheaper than an atomic write.
+    if b.words[at >> 6].load(.Relaxed) & bit != 0 { return false }
+    b.words[at >> 6].fetch_or(bit, .Relaxed) & bit == 0
+}
+
+@inline
+priv fn Shared64.has(b: Shared64, at: u64) -> bool { b.words[at >> 6].load(.Relaxed) >> (at & 63) & 1 == 1 }
+
+/// The same for a single core.
 struct Once { seen: Vec<u64> }
 
 priv fn Once.new(size: u64) -> Once { Once { seen: Vec.filled(size / 64 + 1, 0) } }
+
+priv fn Once.clear(mut o: Once) {
+    for i in 0..o.seen.len() { o.seen[i] = 0 }
+}
 
 @inline
 priv fn Once.first(mut o: Once, at: u64) -> bool {
@@ -105,33 +117,80 @@ priv fn Once.first(mut o: Once, at: u64) -> bool {
     was & bit == 0
 }
 
-priv fn totals_of(s: Store, span: Span, seen: [Seen], views: u64) -> Totals {
-    let t = Totals { views }
-    let once = Once.new(s.visitor_hash.len())
-    for v in 0..span.visits {
-        let x = seen[v]
-        if x.rows == 0 { continue }
-        t.visits += 1
-        t.seconds += (x.last - x.first).to_u64()
-        if x.rows == 1 { t.bounces += 1 }
-        if once.first(s.visit_visitor[span.base + v].to_u64()) { t.visitors += 1 }
+/// The lowest visit in these rows, and how many numbers from there reach the highest.
+priv fn visit_range(s: Store, lo: u64, hi: u64) -> (u64, u64) {
+    let least: u32 = std.u32.MAX
+    let most: u32 = 0
+    for v in s.visit.view_of()[lo..hi] {
+        if v < least { least = v }
+        if v > most { most = v }
     }
-    t
+    if lo == hi { (0, 0) } else { (least.to_u64(), (most - least).to_u64() + 1) }
 }
 
-/// Just the headline numbers, for comparing with the period before.
-pub fn headline(s: Store, from: u32, to: u32, filters: [Filter]) -> Totals {
-    let span = span_of(s, from, to)
-    let keep = chosen(s, span, filters)
-    let seen: Vec<Seen> = Vec.filled(span.visits, Seen {})
-    let views: u64 = 0
-    for i in span.lo..span.hi {
-        let v = s.visit[i].to_u64() - span.base
-        if keep is .Some(k) && k[v] == 0 { continue }
-        note(mut seen[v], s.ts[i])
-        if s.event[i] == 0 { views += 1 }
+priv fn span_of(s: Store, from: u32, to: u32, grain: Grain) -> Span needs { std.tasks.Tasks } {
+    let lo = s.row_at(from)
+    let hi = std.num.max(lo, s.row_at(to))
+    let least: u64 = std.u64.MAX
+    let most: u64 = 0
+    let ranges = std.tasks.par_map_dynamic(chunks(lo, hi, grain.rows * 4), 1) { c => visit_range(s, c.0, c.1) }
+    for (base, n) in ranges {
+        least = std.num.min(least, base)
+        most = std.num.max(most, base + n)
     }
-    totals_of(s, span, seen.view_of(), views)
+    if lo == hi { Span { lo, hi, base: 0, visits: 0, grain } }
+    else { Span { lo, hi, base: least, visits: most - least, grain } }
+}
+
+/// Marks the visits that pass every filter, or returns `None` if there are no filters.
+priv fn chosen(s: Store, span: Span, filters: [Filter]) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
+    if filters.len == 0 { return .None }
+    let wants: Vec<u32> = []
+    let hits: Vec<Shared64> = []
+    for f in filters {
+        let .Some(want) = s.dicts[if f.dim == ENTRY { PAGE } else { f.dim }].lookup(f.value) else {
+            return .Some(Vec.filled(span.visits, 0))
+        }
+        wants.push(want)
+        let by_row = f.dim == PAGE || f.dim == EVENT
+        let hit = Shared64.new(if by_row { span.visits } else { 0 })
+        if by_row {
+            std.tasks.par_for(chunks(span.lo, span.hi, span.grain.rows)) { c =>
+                for i in c.0..c.1 {
+                    // A page only counts as viewed by a page view, not by an event fired on it.
+                    let same = if f.dim == PAGE { s.page[i] == want && s.event[i] == 0 } else { s.event[i] == want }
+                    if same { let _ = hit.first(s.visit[i].to_u64() - span.base) }
+                }
+            }
+        }
+        hits.push(hit)
+    }
+    let parts = std.tasks.par_map_dynamic(chunks(0, span.visits, span.grain.visits), 1) { c =>
+        let keep: Vec<u8> = Vec.filled(c.1 - c.0, 1)
+        for k in 0..filters.len {
+            let dim = filters[k].dim
+            if dim == PAGE || dim == EVENT {
+                for v in c.0..c.1 {
+                    if !hits[k].has(v) { keep[v - c.0] = 0 }
+                }
+            } else {
+                let codes = codes_of(s, dim)
+                for v in c.0..c.1 {
+                    if codes[span.base + v] != wants[k] { keep[v - c.0] = 0 }
+                }
+            }
+        }
+        keep
+    }
+    let all: Vec<u8> = Vec.with_capacity(span.visits)
+    for p in parts { all.append_copy(p) }
+    .Some(all)
+}
+
+/// The column holding a dimension that is fixed per visit.
+@inline
+priv fn codes_of(s: Store, dim: u64) -> [u32] from { s } {
+    if dim == ENTRY { s.visit_entry.view_of() } else { s.visit_facts[dim - SOURCE].view_of() }
 }
 
 @inline
@@ -139,6 +198,88 @@ priv fn note(mut x: Seen, ts: u32) {
     if x.rows == 0 { x.first = ts }
     x.last = ts
     x.rows += 1
+}
+
+/// What a chunk of rows found.
+struct RowsPart { base: u64, seen: Vec<Seen>, points: Vec<Point>, pages: Vec<u32>, events: Vec<u32> }
+
+/// Reads the rows of chart points `from..to`. Points aren't shared between chunks, so each can count its visitors alone.
+priv fn read_rows(s: Store, span: Span, keep: Option<Vec<u8>>, cuts: [u64], at: [u32], from: u64, to: u64, names: bool) -> RowsPart {
+    let (base, visits) = visit_range(s, cuts[from], cuts[to])
+    let part = RowsPart {
+        base, seen: Vec.filled(visits, Seen {}), points: [],
+        pages: Vec.filled(if names { s.dicts[PAGE].len() } else { 0 }, 0),
+        events: Vec.filled(if names { s.dicts[EVENT].len() } else { 0 }, 0),
+    }
+    let once = Once.new(if names { s.visitor_hash.len() } else { 0 })
+    for p in from..to {
+        let mark = (p + 1).to_u32()
+        let point = Point { at: at[p], views: 0, visitors: 0 }
+        if names && p > from { once.clear() }
+        for i in cuts[p]..cuts[p + 1] {
+            let visit = s.visit[i].to_u64()
+            if keep is .Some(k) && k[visit - span.base] == 0 { continue }
+            let event = s.event[i].to_u64()
+            if event == 0 { point.views += 1 }
+            let x = part.seen[visit - base]
+            note(mut x, s.ts[i])
+            if names {
+                if event == 0 { part.pages[s.page[i].to_u64()] += 1 } else { part.events[event] += 1 }
+                if x.point != mark {
+                    x.point = mark
+                    if once.first(s.visit_visitor[visit].to_u64()) { point.visitors += 1 }
+                }
+            }
+            part.seen[visit - base] = x
+        }
+        part.points.push(point)
+    }
+    part
+}
+
+/// What a chunk of visits found. `counts` is indexed by dimension from `SOURCE`.
+struct VisitsPart { alive: Vec<u8>, totals: Totals, counts: Vec<Vec<u32>> }
+
+/// Adds up what every row chunk saw of visits `lo..hi`, numbered from `span.base`.
+priv fn read_visits(s: Store, span: Span, rows: [RowsPart], people: Shared64, lo: u64, hi: u64, names: bool) -> VisitsPart {
+    let all: Vec<Seen> = Vec.filled(hi - lo, Seen {})
+    for r in rows {
+        let begin = std.num.max(span.base + lo, r.base)
+        let end = std.num.min(span.base + hi, r.base + r.seen.len())
+        for v in begin..std.num.max(begin, end) {
+            let x = r.seen[v - r.base]
+            if x.rows == 0 { continue }
+            // Row chunks are in time order, so later ones only move the end.
+            let y = all[v - span.base - lo]
+            if y.rows == 0 { y.first = x.first }
+            y.last = x.last
+            y.rows += x.rows
+            all[v - span.base - lo] = y
+        }
+    }
+    let part = VisitsPart { alive: Vec.filled(hi - lo, 0), totals: Totals {}, counts: [] }
+    for k in 0..all.len() {
+        let x = all[k]
+        if x.rows == 0 { continue }
+        part.alive[k] = 1
+        part.totals.visits += 1
+        part.totals.seconds += (x.last - x.first).to_u64()
+        if x.rows == 1 { part.totals.bounces += 1 }
+        if people.first(s.visit_visitor[span.base + lo + k].to_u64()) { part.totals.visitors += 1 }
+    }
+    if names {
+        for d in SOURCE..=ENTRY {
+            let codes = codes_of(s, d)[span.base + lo..span.base + hi]
+            let counts: Vec<u32> = Vec.filled(s.dicts[if d == ENTRY { PAGE } else { d }].len(), 0)
+            for k in 0..codes.len { counts[codes[k].to_u64()] += part.alive[k].to_u32() }
+            part.counts.push(counts)
+        }
+    }
+    part
+}
+
+priv fn add_counts(mut into: Vec<u32>, more: [u32]) {
+    for i in 0..more.len { into[i] += more[i] }
 }
 
 /// Which names have the highest counts, highest first. Ties go to the name seen first.
@@ -155,121 +296,143 @@ priv fn leaders(counts: [u32], limit: u64, skip_blank: bool) -> Vec<(u32, u32)> 
     best
 }
 
-priv fn rows_of(d: Dict, best: [(u32, u32)]) -> Vec<Row> {
-    let rows: Vec<Row> = []
-    for (code, n) in best { rows.push(Row { name: d.text(code.to_u64()), count: n.to_u64(), visitors: 0 }) }
-    rows
+/// The leading names of one panel, and where each is in the list.
+struct Board { best: Vec<(u32, u32)>, place: Vec<u8>, people: Shared64 }
+
+priv fn board_of(s: Store, counts: [u32], limit: u64, skip_blank: bool) -> Board {
+    let best = leaders(counts, limit, skip_blank)
+    let place: Vec<u8> = Vec.filled(counts.len, NO_PLACE)
+    for k in 0..best.len() { place[best[k].0.to_u64()] = k.to_u8() }
+    let people = Shared64.new(s.visitor_hash.len() * best.len())
+    Board { best, place, people }
 }
 
-pub fn answer(s: Store, ask: Ask) -> Answer {
+/// Counts this visitor for the name `code`, if it is a leader and they are new to it.
+@inline
+priv fn Board.tally(b: Board, mut found: Vec<u64>, code: u32, who: u64, people: u64) {
+    let k = b.place[code.to_u64()]
+    if k != NO_PLACE && b.people.first(people * k.to_u64() + who) { found[k.to_u64()] += 1 }
+}
+
+priv fn no_tallies(boards: [Board]) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for b in boards { out.push(Vec.filled(b.best.len(), 0)) }
+    out
+}
+
+/// Distinct visitors for the leading names of every panel, indexed like `boards`.
+priv fn count_visitors(s: Store, span: Span, keep: Option<Vec<u8>>, visits: [VisitsPart], boards: [Board]) -> Vec<Vec<u64>> needs { std.tasks.Tasks } {
+    let people = s.visitor_hash.len()
+    let parts = std.tasks.par_map_dynamic(chunks(span.lo, span.hi, span.grain.rows), 1) { c =>
+        let found = no_tallies(boards)
+        for i in c.0..c.1 {
+            let visit = s.visit[i].to_u64()
+            if keep is .Some(m) && m[visit - span.base] == 0 { continue }
+            let event = s.event[i]
+            let (d, code) = if event == 0 { (PAGE, s.page[i]) } else { (EVENT, event) }
+            boards[d].tally(mut found[d], code, s.visit_visitor[visit].to_u64(), people)
+        }
+        found
+    }
+    let more = std.tasks.par_map_dynamic(chunks(0, visits.len, 1), 1) { c =>
+        let found = no_tallies(boards)
+        let alive = visits[c.0].alive.view_of()
+        let first = span.base + c.0 * span.grain.visits
+        for d in SOURCE..=ENTRY {
+            let codes = codes_of(s, d)
+            for k in 0..alive.len {
+                if alive[k] != 0 { boards[d].tally(mut found[d], codes[first + k], s.visit_visitor[first + k].to_u64(), people) }
+            }
+        }
+        found
+    }
+    let sums = no_tallies(boards)
+    for list in [parts, more] {
+        for found in list {
+            for d in 0..sums.len() {
+                for k in 0..sums[d].len() { sums[d][k] += found[d][k] }
+            }
+        }
+    }
+    sums
+}
+
+/// Splits the chart points into groups with about equal numbers of rows.
+priv fn group_points(cuts: [u64], least: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let last = cuts.len - 1
+    let share = std.num.max(least, (cuts[last] - cuts[0]) / 32)
+    let from: u64 = 0
+    for p in 1..=last {
+        if cuts[p] - cuts[from] >= share || p == last {
+            out.push((from, p))
+            from = p
+        }
+    }
+    out
+}
+
+/// Just the headline numbers, for comparing with the period before.
+pub fn headline(s: Store, from: u32, to: u32, filters: [Filter], grain: Grain = GRAIN) -> Totals needs { std.tasks.Tasks } {
+    // Nothing here is counted per point, so equal slices of rows stand in for points.
+    let span = span_of(s, from, to, grain)
+    let cuts: Vec<u64> = [span.lo]
+    for c in chunks(span.lo, span.hi, span.grain.rows) { cuts.push(c.1) }
+    work_out(s, span, cuts.view_of(), Vec.filled(cuts.len(), 0u32).view_of(), filters, 0, false).totals
+}
+
+pub fn answer(s: Store, ask: Ask, grain: Grain = GRAIN) -> Answer needs { std.tasks.Tasks } {
     if ask.points.is_empty() { return Answer {} }
-    let span = span_of(s, ask.points[0], ask.to)
-    let keep = chosen(s, span, ask.filters.view_of())
-    let seen: Vec<Seen> = Vec.filled(span.visits, Seen {})
-    let pages: Vec<u32> = Vec.filled(s.dicts[PAGE].len(), 0)
-    let events: Vec<u32> = Vec.filled(s.dicts[EVENT].len(), 0)
-    // The last chart point each visitor was counted in.
-    let stamp: Vec<u32> = Vec.filled(s.visitor_hash.len(), 0)
-    let points: Vec<Point> = []
-    let views: u64 = 0
-
-    for p in 0..ask.points.len() {
-        let at = ask.points[p]
-        let end = if p + 1 < ask.points.len() { ask.points[p + 1] } else { ask.to }
-        let mark = (p + 1).to_u32()
-        let point = Point { at, views: 0, visitors: 0 }
-        let lo = std.num.clamp(s.row_at(at), span.lo, span.hi)
-        let hi = std.num.clamp(s.row_at(end), lo, span.hi)
-        for i in lo..hi {
-            let v = s.visit[i].to_u64() - span.base
-            if keep is .Some(k) && k[v] == 0 { continue }
-            let event = s.event[i].to_u64()
-            if event == 0 {
-                point.views += 1
-                pages[s.page[i].to_u64()] += 1
-            } else {
-                events[event] += 1
-            }
-            let x = seen[v]
-            note(mut x, s.ts[i])
-            if x.point != mark {
-                x.point = mark
-                let who = s.visit_visitor[span.base + v].to_u64()
-                if stamp[who] != mark {
-                    stamp[who] = mark
-                    point.visitors += 1
-                }
-            }
-            seen[v] = x
-        }
-        views += point.views
-        points.push(point)
-    }
-
-    let totals = totals_of(s, span, seen.view_of(), views)
-    let top_pages = leaders(pages.view_of(), ask.limit, false)
-    let top_events = leaders(events.view_of(), ask.limit, true)
-    let panels: Vec<Vec<Row>> = [
-        rows_of(s.dicts[PAGE], top_pages.view_of()), rows_of(s.dicts[EVENT], top_events.view_of()),
-    ]
-    add_visitors(s, span, keep, top_pages.view_of(), top_events.view_of(), mut panels)
-
-    for d in SOURCE..=ENTRY {
-        let names = if d == ENTRY { PAGE } else { d }
-        let codes = if d == ENTRY { s.visit_entry.view_of() } else { s.visit_facts[d - SOURCE].view_of() }
-        let counts: Vec<u32> = Vec.filled(s.dicts[names].len(), 0)
-        for v in 0..span.visits {
-            if seen[v].rows != 0 { counts[codes[span.base + v].to_u64()] += 1 }
-        }
-        let best = leaders(counts.view_of(), ask.limit, d == CAMPAIGN)
-        panels.push(rows_of(s.dicts[names], best.view_of()))
-        let place = places(s.dicts[names].len(), best.view_of())
-        count_visitors(s, span, seen.view_of(), codes, place.view_of(), best.view_of(), mut panels[d])
-    }
-    Answer { totals, points, panels }
+    let span = span_of(s, ask.points[0], ask.to, grain)
+    let cuts: Vec<u64> = []
+    for at in ask.points { cuts.push(std.num.clamp(s.row_at(at), span.lo, span.hi)) }
+    cuts.push(span.hi)
+    work_out(s, span, cuts.view_of(), ask.points.view_of(), ask.filters.view_of(), ask.limit, true)
 }
 
-/// Gives each leader a small number so the rows can be matched to it with one lookup.
-priv fn places(size: u64, best: [(u32, u32)]) -> Vec<u8> {
-    let place: Vec<u8> = Vec.filled(size, 255)
-    for k in 0..best.len { place[best[k].0.to_u64()] = k.to_u8() }
-    place
-}
-
-/// Fills in distinct visitors for the leading pages and events.
-priv fn add_visitors(
-    s: Store, span: Span, keep: Option<Vec<u8>>, top_pages: [(u32, u32)], top_events: [(u32, u32)], mut panels: Vec<Vec<Row>>,
-) {
-    let people = s.visitor_hash.len()
-    let page_place = places(s.dicts[PAGE].len(), top_pages)
-    let event_place = places(s.dicts[EVENT].len(), top_events)
-    let page_once = Once.new(people * top_pages.len)
-    let event_once = Once.new(people * top_events.len)
-    for i in span.lo..span.hi {
-        let event = s.event[i].to_u64()
-        let k = if event == 0 { page_place[s.page[i].to_u64()] } else { event_place[event] }.to_u64()
-        if k == 255 { continue }
-        let visit = s.visit[i].to_u64()
-        if keep is .Some(m) && m[visit - span.base] == 0 { continue }
-        let at = people * k + s.visit_visitor[visit].to_u64()
-        if event == 0 {
-            if page_once.first(at) { panels[PAGE][k].visitors += 1 }
-        } else if event_once.first(at) {
-            panels[EVENT][k].visitors += 1
+/// Point `p` covers rows `cuts[p]..cuts[p + 1]`. Without `names`, only the totals are worked out.
+priv fn work_out(s: Store, span: Span, cuts: [u64], at: [u32], filters: [Filter], limit: u64, names: bool) -> Answer needs { std.tasks.Tasks } {
+    let out = Answer {}
+    if cuts.len < 2 { return out }
+    let keep = chosen(s, span, filters)
+    let rows = std.tasks.par_map_dynamic(group_points(cuts, span.grain.rows), 1) { g => read_rows(s, span, keep, cuts, at, g.0, g.1, names) }
+    let people = Shared64.new(s.visitor_hash.len())
+    let visits = std.tasks.par_map_dynamic(chunks(0, span.visits, span.grain.visits), 1) { c =>
+        read_visits(s, span, rows.view_of(), people, c.0, c.1, names)
+    }
+    for r in rows {
+        for p in r.points {
+            out.totals.views += p.views
+            out.points.push(p)
         }
     }
-}
-
-/// Fills in distinct visitors for a panel whose value is fixed per visit.
-priv fn count_visitors(s: Store, span: Span, seen: [Seen], codes: [u32], place: [u8], best: [(u32, u32)], mut rows: Vec<Row>) {
-    let people = s.visitor_hash.len()
-    let once = Once.new(people * best.len)
-    for v in 0..span.visits {
-        if seen[v].rows == 0 { continue }
-        let k = place[codes[span.base + v].to_u64()].to_u64()
-        if k == 255 { continue }
-        if once.first(people * k + s.visit_visitor[span.base + v].to_u64()) { rows[k].visitors += 1 }
+    for v in visits {
+        out.totals.visits += v.totals.visits
+        out.totals.visitors += v.totals.visitors
+        out.totals.bounces += v.totals.bounces
+        out.totals.seconds += v.totals.seconds
     }
+    if !names { return out }
+
+    let boards: Vec<Board> = []
+    for d in 0..=ENTRY {
+        let counts: Vec<u32> = Vec.filled(s.dicts[if d == ENTRY { PAGE } else { d }].len(), 0)
+        if d == PAGE { for r in rows { add_counts(mut counts, r.pages.view_of()) } }
+        else if d == EVENT { for r in rows { add_counts(mut counts, r.events.view_of()) } }
+        else { for v in visits { add_counts(mut counts, v.counts[d - SOURCE].view_of()) } }
+        boards.push(board_of(s, counts.view_of(), limit, d == EVENT || d == CAMPAIGN))
+    }
+    let visitors = count_visitors(s, span, keep, visits.view_of(), boards.view_of())
+    for d in 0..=ENTRY {
+        let names_of = s.dicts[if d == ENTRY { PAGE } else { d }]
+        let list: Vec<Row> = []
+        for k in 0..boards[d].best.len() {
+            let (code, n) = boards[d].best[k]
+            list.push(Row { name: names_of.text(code.to_u64()), count: n.to_u64(), visitors: visitors[d][k] })
+        }
+        out.panels.push(list)
+    }
+    out
 }
 
 @derive(std.Json, Eq, Show)

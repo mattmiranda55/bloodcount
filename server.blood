@@ -97,7 +97,7 @@ priv fn dim_named(name: str) -> Option<u64> {
     .None
 }
 
-priv fn stats(st: State, id: str, body: [u8], now: u32) -> http.Response needs { std.sys.Clock } {
+priv fn stats(st: State, id: str, body: [u8], now: u32) -> http.Response needs { std.sys.Clock, std.tasks.Tasks } {
     let .Some(at) = st.find(id) else { return problem(404, "no such site") }
     let q = std.json.decode_bytes<Question>(body) catch { std.json.Bad { .. } => return problem(400, "not a valid question") }
     if q.points.is_empty() || q.points.len() > 1000 || q.limit > 200 || q.filters.len() > 16 {
@@ -153,7 +153,7 @@ priv fn file(kind: str, body: str) -> http.Response {
 /// Changes must be sent as JSON, which other websites' pages can't do without permission.
 priv fn is_json(req: http.Request) -> bool { (req.header("content-type") ?? "").starts_with("application/json") }
 
-pub layer App.Live(state: view std.sync.Shared<std.sync.Mutex<State>>): http.App needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+pub layer App.Live(move state: std.sync.Shared<std.sync.Mutex<State>>): http.App needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", R_INDEX)?
         b.add(.Get, "/app.js", R_APP)?
@@ -181,7 +181,7 @@ pub layer App.Live(state: view std.sync.Shared<std.sync.Mutex<State>>): http.App
     }
 }
 
-priv fn respond(mut st: State, req: http.Request, now: u32) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+priv fn respond(mut st: State, req: http.Request, now: u32) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let id = req.param(0) ?? ""
     match req.route_id {
         R_INDEX => file("text/html; charset=utf-8", INDEX_HTML)
