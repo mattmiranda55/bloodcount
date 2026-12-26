@@ -101,6 +101,27 @@ thead th { color: var(--soft); position: sticky; top: 0; background: var(--page)
 .more { margin-top: 6px; }
 .none { color: var(--soft); padding: 10px 0; }
 
+.wide { border-top: 1px solid var(--rule); margin-top: 30px; padding-top: 18px; }
+.was { color: var(--soft); font-size: 13px; }
+.goals { display: grid; grid-template-columns: 1fr 1fr; gap: 24px 40px; padding-top: 10px; }
+.goals > .none { grid-column: 1 / -1; padding-top: 0; max-width: 70ch; }
+.goals h3 { margin: 0; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+.quiet { border-color: transparent; color: var(--soft); background: none; margin-right: -12px; }
+div.item:hover .name i { background: var(--bar); }
+
+.hours { table-layout: fixed; border-collapse: separate; border-spacing: 2px; margin: 6px 0 0 -2px; font-size: 13px; color: var(--soft); }
+.hours th, .hours td { border: 0; padding: 0; text-align: left; position: relative; }
+.hours thead td, .hours tbody th { width: 42px; }
+.hours tbody td { height: 26px; border-radius: 3px; background: var(--raised); }
+.hours tbody td:hover { outline: 2px solid var(--ink); }
+
+#returning .was { max-width: 90ch; margin: 2px 0 12px; }
+.wide-table { overflow-x: auto; }
+.returning { min-width: 760px; border-collapse: separate; border-spacing: 2px; }
+.returning th, .returning td { border: 0; border-radius: 3px; white-space: nowrap; }
+.returning tbody th { text-align: left; padding-left: 0; }
+.returning tbody tr:first-child > * { font-weight: 600; }
+
 .foot { color: var(--soft); font-size: 13px; padding-block: 30px 40px; }
 .tip { position: fixed; z-index: 5; pointer-events: none; background: var(--ink); color: var(--page); border-radius: 6px; padding: 8px 12px; font-size: 13px; max-width: 280px; }
 .tip b { font-size: 15px; font-variant-numeric: tabular-nums; }
@@ -115,6 +136,14 @@ dialog::backdrop { background: rgb(20 8 8 / .5); }
 dialog h2 { font-size: 19px; margin-bottom: 12px; }
 form { display: grid; gap: 12px; }
 form label { display: grid; gap: 4px; }
+fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+legend { padding: 0; margin-bottom: 4px; }
+.step { display: flex; gap: 8px; margin-bottom: 8px; }
+.step select { flex: none; }
+.step input { min-width: 0; }
+#goal .note { margin: 0; }
+#goal .error { padding: 0; }
+#delete-goal { margin-left: auto; }
 input { width: 100%; }
 pre { margin-block: 14px; padding: 14px; background: var(--raised); border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.5 ui-monospace, monospace; }
 code { font: .92em ui-monospace, monospace; }
@@ -134,7 +163,7 @@ details form { margin-top: 12px; }
   .figure { padding-inline: 12px; }
   .figure:nth-child(odd) { border-left: 0; padding-left: 0; }
   .figure:nth-child(n + 3) { border-top: 1px solid var(--rule); }
-  .panels { grid-template-columns: minmax(0, 1fr); }
+  .panels, .goals { grid-template-columns: minmax(0, 1fr); }
   .plot { height: 210px; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }

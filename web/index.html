@@ -41,6 +41,14 @@
       <div class="table-box" id="trend-table" hidden></div>
     </section>
     <div class="panels" id="panels"></div>
+    <section class="wide" aria-labelledby="goals-title">
+      <div class="head"><h2 id="goals-title">Goals</h2><button type="button" id="add-goal">Add goal</button></div>
+      <div class="goals" id="goals"></div>
+    </section>
+    <section class="wide" aria-labelledby="returning-title">
+      <h2 id="returning-title">Returning visitors</h2>
+      <div id="returning"></div>
+    </section>
   </div>
   <p class="foot" id="foot"></p>
 </main>
@@ -72,6 +80,21 @@
       <div class="row"><input id="confirm" autocomplete="off"><button type="submit" class="danger" id="delete" disabled>Delete site</button></div>
     </form>
   </details>
+</dialog>
+<dialog id="goal">
+  <h2 id="goal-title"></h2>
+  <form id="goal-form">
+    <label>Name<input id="goal-name" required maxlength="100" placeholder="Signed up" autocomplete="off"></label>
+    <fieldset>
+      <legend>What visitors should do, in this order</legend>
+      <div id="goal-steps"></div>
+      <button type="button" id="add-step">Add step</button>
+    </fieldset>
+    <p class="note">They can do other things in between. End with <code>*</code> to match everything that starts the same, like <code>/blog/*</code>.</p>
+    <p class="error" id="goal-error" role="alert" hidden></p>
+    <div class="row"><button type="submit" class="main">Save goal</button><button type="button" id="close-goal">Cancel</button><button type="button" class="danger" id="delete-goal">Delete goal</button></div>
+  </form>
+  <datalist id="known-page"></datalist><datalist id="known-event"></datalist>
 </dialog>
 <div class="tip" id="tip" hidden></div>
 <script src="/app.js"></script>

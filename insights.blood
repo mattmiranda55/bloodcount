@@ -1,0 +1,253 @@
+/// Goals, returning visitors and busy hours: the questions that follow visitors over time or depend on a clock.
+namespace bloodcount
+
+/// One step of a goal: a page viewed or an event fired. A value ending in `*` matches everything that starts with it.
+@derive(std.Json, Eq, Show)
+pub struct Step { pub by: str, pub value: str }
+
+/// Something visitors should do, in one or more steps. Other pages and events may come between steps.
+@derive(std.Json, Eq, Show)
+pub struct Goal { pub name: str, pub steps: Vec<Step> }
+
+/// More steps than this don't fit the byte that says which steps an event matches.
+pub const MOST_STEPS: u64 = 8
+
+/// From `at` on, the reader's clock shows UTC plus `offset` seconds. Before the first one, its offset applies too.
+@derive(std.Json, Eq, Show, Copy)
+pub struct Shift { pub at: u32, pub offset: i64 }
+
+/// Visitors first seen on the day that starts at `at`.
+@derive(std.Json, Eq, Show)
+pub struct Cohort {
+    pub at: u32,
+    pub visitors: u64,
+    /// How many were active again 1, 2, ... days later. Stops at the last day that can be known.
+    pub back: Vec<u64>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Insights {
+    /// Page views in each hour of the week, starting on Sunday at midnight.
+    pub hours: Vec<u64>,
+    pub returning: Vec<Cohort>,
+    /// For each goal, how many visitors got as far as each step.
+    pub goals: Vec<Vec<u64>>,
+}
+
+const HOUR: u64 = 3600
+pub const WEEK_HOURS: u64 = 168
+/// How many days visitors are followed for.
+pub const FOLLOW_DAYS: u64 = 28
+
+/// Seconds on the reader's clock, counted from a Sunday at midnight just before 1970 so they are never negative.
+@inline
+priv fn local(ts: u32, offset: i64) -> u64 { (ts.to_i64() + offset + 345_600).to_u64() }
+
+/// Every moment in `from..to` when the reader's clock starts another `unit`, and that unit's number. The first is `from`.
+/// Also says whether `to` is itself such a moment, so the last unit is complete.
+priv fn ticks(clock: [Shift], from: u32, to: u32, unit: u64) -> (Vec<(u32, u64)>, bool) {
+    let out: Vec<(u32, u64)> = []
+    let k: u64 = 0
+    let at = from
+    while at < to {
+        while k + 1 < clock.len && clock[k + 1].at <= at { k += 1 }
+        let here = local(at, clock[k].offset)
+        let n = here / unit
+        // Clocks that go back repeat an hour. If that crosses midnight, the day before doesn't start again.
+        if out.is_empty() || out[out.len() - 1].1 < n || (unit == HOUR && out[out.len() - 1].1 != n) { out.push((at, n)) }
+        let next = at.to_u64() + unit - here % unit
+        if k + 1 < clock.len { next = std.num.min(next, clock[k + 1].at.to_u64()) }
+        at = std.num.min(next, to.to_u64()).to_u32()
+    }
+    while k + 1 < clock.len && clock[k + 1].at <= to { k += 1 }
+    (out, local(to, clock[k].offset) % unit == 0)
+}
+
+pub fn insights(s: Store, from: u32, to: u32, clock: [Shift], goals: [Goal], filters: [Filter], grain: Grain = GRAIN) -> Insights needs { std.tasks.Tasks } {
+    let span = span_of(s, from, to, grain)
+    let keep = chosen(s, span, filters)
+    let found: Vec<Vec<u64>> = []
+    for g in goals { found.push(reach(s, span, keep, g)) }
+    if span.lo == span.hi { return Insights { hours: Vec.filled(WEEK_HOURS, 0), returning: [], goals: found } }
+    // Nothing happens outside the events there are, so a range of all time costs no more than it has to.
+    let first = std.num.max(from, s.ts[span.lo])
+    let last = s.ts[span.hi - 1]
+    let end = std.num.min(to.to_u64(), last.to_u64() + (FOLLOW_DAYS + 2) * DAY).to_u32()
+    Insights {
+        hours: busy_hours(s, span, keep, clock, first, std.num.min(to, last + 1)),
+        returning: returning(s, span, keep, clock, first, end),
+        goals: found,
+    }
+}
+
+priv fn busy_hours(s: Store, span: Span, keep: Option<Vec<u8>>, clock: [Shift], from: u32, to: u32) -> Vec<u64> needs { std.tasks.Tasks } {
+    let (hours, _) = ticks(clock, from, to, HOUR)
+    let cuts: Vec<u64> = []
+    for h in hours { cuts.push(s.row_at(h.0)) }
+    cuts.push(span.hi)
+    let parts = std.tasks.par_map_dynamic(group_points(cuts.view_of(), span.grain.rows), 1) { g =>
+        let sums: Vec<u64> = Vec.filled(WEEK_HOURS, 0)
+        for h in g.0..g.1 {
+            let views: u64 = 0
+            if keep is .Some(k) {
+                for i in cuts[h]..cuts[h + 1] {
+                    if s.event[i] == 0 && k[s.visit[i].to_u64() - span.base] != 0 { views += 1 }
+                }
+            } else {
+                for e in s.event.view_of()[cuts[h]..cuts[h + 1]] { views += if e == 0 { 1 } else { 0 } }
+            }
+            sums[hours[h].1 % WEEK_HOURS] += views
+        }
+        sums
+    }
+    let out: Vec<u64> = Vec.filled(WEEK_HOURS, 0)
+    for p in parts {
+        for h in 0..WEEK_HOURS { out[h] += p[h] }
+    }
+    out
+}
+
+/// One more than the highest number in `xs[lo..hi]`, or 0 if there are none.
+priv fn past_highest(xs: [u32], lo: u64, hi: u64, grain: Grain) -> u64 needs { std.tasks.Tasks } {
+    let most: u64 = 0
+    let parts = std.tasks.par_map_dynamic(chunks(lo, hi, grain.rows * 4), 1) { c =>
+        let high: u32 = 0
+        for x in xs[c.0..c.1] { if x > high { high = x } }
+        high.to_u64() + 1
+    }
+    for p in parts { most = std.num.max(most, p) }
+    most
+}
+
+/// Follows the visitors first seen on each day. Visitors and visits are numbered in the order they first appear, so
+/// the new ones of a day are a range of numbers.
+///
+/// With filters, a visitor is followed if a visit on their first day passes, and coming back in any visit counts.
+priv fn returning(s: Store, span: Span, keep: Option<Vec<u8>>, clock: [Shift], from: u32, to: u32) -> Vec<Cohort> needs { std.tasks.Tasks } {
+    let (days, whole) = ticks(clock, from, to, DAY)
+    let count = days.len()
+    let cuts: Vec<u64> = []
+    for d in days { cuts.push(s.row_at(d.0)) }
+    cuts.push(span.hi)
+    // How many visits and visitors there had been when each day began.
+    let visits: Vec<u64> = [past_highest(s.visit.view_of(), 0, cuts[0], span.grain)]
+    let known: Vec<u64> = [past_highest(s.visit_visitor.view_of(), 0, visits[0], span.grain)]
+    let highest = std.tasks.par_map_dynamic(chunks(0, count, 1), 1) { d =>
+        let (base, n) = visit_range(s, cuts[d.0], cuts[d.1])
+        base + n
+    }
+    for d in 0..count { visits.push(std.num.max(visits[d], highest[d])) }
+    let joined = std.tasks.par_map_dynamic(chunks(0, count, 1), 1) { d =>
+        let high: u32 = 0
+        for v in s.visit_visitor.view_of()[visits[d.0]..visits[d.1]] { if v >= high { high = v + 1 } }
+        high.to_u64()
+    }
+    for d in 0..count { known.push(std.num.max(known[d], joined[d])) }
+
+    // The day each new visitor is followed from, counted from 1, or 0 if the filters leave them out.
+    let starts = std.tasks.par_map_dynamic(chunks(0, count, 1), 1) { d =>
+        let mark = d.1.to_u32()
+        let .Some(k) = keep else { return Vec.filled(known[d.1] - known[d.0], mark) }
+        let out: Vec<u32> = Vec.filled(known[d.1] - known[d.0], 0)
+        for v in visits[d.0]..visits[d.1] {
+            let who = s.visit_visitor[v].to_u64()
+            if who >= known[d.0] && k[v - span.base] != 0 { out[who - known[d.0]] = mark }
+        }
+        out
+    }
+    let day_of: Vec<u32> = Vec.with_capacity(known[count] - known[0])
+    let out: Vec<Cohort> = []
+    for d in 0..count {
+        let size: u64 = 0
+        for x in starts[d] { size += if x == 0 { 0 } else { 1 } }
+        day_of.append_copy(starts[d])
+        out.push(Cohort { at: days[d].0, visitors: size, back: [] })
+    }
+
+    // `seen[d][n]`: who was active on day `d`, `n` days after their first.
+    let seen = std.tasks.par_map_dynamic(chunks(0, count, 1), 1) { d =>
+        let sums: Vec<u64> = Vec.filled(FOLLOW_DAYS + 1, 0)
+        let once = Once.new(day_of.len())
+        for i in cuts[d.0]..cuts[d.1] {
+            let who = s.visit_visitor[s.visit[i].to_u64()].to_u64()
+            if who < known[0] { continue }
+            let mark = day_of[who - known[0]].to_u64()
+            if mark == 0 || mark > d.0 || d.1 - mark > FOLLOW_DAYS { continue }
+            if once.first(who - known[0]) { sums[d.1 - mark] += 1 }
+        }
+        sums
+    }
+    let complete = if whole { count } else { count - 1 }
+    for d in 0..count {
+        // Everyone gets a new number at the next rotation, so nobody can be followed past it.
+        let until = (days[d].0.to_u64() / ROTATE_SECONDS + 1) * ROTATE_SECONDS
+        for n in 1..=FOLLOW_DAYS {
+            if d + n >= complete { break }
+            let ends = if d + n + 1 < count { days[d + n + 1].0 } else { to }
+            if ends.to_u64() > until { break }
+            out[d].back.push(seen[d + n][n])
+        }
+    }
+    out
+}
+
+/// Which codes of a dictionary a step matches. Code 0 of `EVENT` means there was no event.
+priv fn mark_step(d: Dict, step: Step, bit: u8, blank: bool, mut masks: Vec<u8>) {
+    if step.value.ends_with("*") {
+        let start = std.bytes.of_str(step.value[0..step.value.len() - 1])
+        for c in 0..d.len() {
+            let text = d.value(c)
+            if (blank || c > 0) && text.len >= start.len() && text[0..start.len()] == start.view_of() { masks[c] |= bit }
+        }
+    } else if d.lookup(step.value) is .Some(c) {
+        if blank || c > 0 { masks[c.to_u64()] |= bit }
+    }
+}
+
+/// How many visitors got as far as each step, in order. Rows that match no step are dropped first. The rest are dealt
+/// out by visitor, so each core can walk its own visitors' rows in time order.
+priv fn reach(s: Store, span: Span, keep: Option<Vec<u8>>, goal: Goal) -> Vec<u64> needs { std.tasks.Tasks } {
+    let counts: Vec<u64> = Vec.filled(goal.steps.len(), 0)
+    let pages: Vec<u8> = Vec.filled(s.dicts[PAGE].len(), 0)
+    let events: Vec<u8> = Vec.filled(s.dicts[EVENT].len(), 0)
+    for k in 0..goal.steps.len() {
+        let bit = 1u8 << k.to_u8()
+        if goal.steps[k].by == "event" { mark_step(s.dicts[EVENT], goal.steps[k], bit, false, mut events) }
+        else { mark_step(s.dicts[PAGE], goal.steps[k], bit, true, mut pages) }
+    }
+    let shift: u64 = 0
+    while s.visitor_hash.len() >> shift >= 64 { shift += 1 }
+    let dealt = std.tasks.par_map_dynamic(chunks(span.lo, span.hi, span.grain.rows), 1) { c =>
+        let hands: Vec<Vec<u64>> = []
+        for _ in 0..64 { hands.push([]) }
+        for i in c.0..c.1 {
+            let event = s.event[i].to_u64()
+            let mask = if event == 0 { pages[s.page[i].to_u64()] } else { events[event] }
+            if mask == 0 { continue }
+            let visit = s.visit[i].to_u64()
+            if keep is .Some(k) && k[visit - span.base] == 0 { continue }
+            let who = s.visit_visitor[visit].to_u64()
+            hands[who >> shift].push(who << 8 | mask.to_u64())
+        }
+        hands
+    }
+    let parts = std.tasks.par_map_dynamic(chunks(0, 64, 1), 1) { h =>
+        let done: Vec<u8> = Vec.filled(1u64 << shift, 0)
+        let sums: Vec<u64> = Vec.filled(MOST_STEPS, 0)
+        for hands in dealt {
+            for x in hands[h.0] {
+                let who = (x >> 8) & ((1u64 << shift) - 1)
+                let step = done[who].to_u64()
+                if (x & 255) >> step & 1 == 1 {
+                    sums[step] += 1
+                    done[who] += 1
+                }
+            }
+        }
+        sums
+    }
+    for p in parts {
+        for k in 0..counts.len() { counts[k] += p[k] }
+    }
+    counts
+}

@@ -19,9 +19,10 @@ fn built_from(n: u64) -> Store {
     s
 }
 
-/// Two stores hold the same thing exactly when their full packs are the same bytes.
+/// Two stores hold the same thing exactly when their full packs and their exit pages, which packs leave out, are the same.
 fn dump(s: Store) -> Vec<u8> {
     let bytes = encode_pack(s, mark_of(Store.new(1)))
+    for page in s.visit_exit { bytes.push_u32_le(page) }
     std.bytes.Bytes.into_vec(move bytes)
 }
 

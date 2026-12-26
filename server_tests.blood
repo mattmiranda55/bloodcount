@@ -44,16 +44,21 @@ test "a page view travels from the script to the dashboard" {
             })
             assert got.totals == Totals { views: 1, visitors: 1, visits: 1, bounces: 1, seconds: 0 }
             let firsts: Vec<str> = []
-            for d in 0..=ENTRY { firsts.push(if got.panels[d].is_empty() { "-" } else { got.panels[d][0].name.clone() }) }
-            assert firsts == ["/pricing", "-", "google.com", "x", "GB", "Chrome", "macOS", "Desktop", "/pricing"]
+            for d in 0..=EXIT { firsts.push(if got.panels[d].is_empty() { "-" } else { got.panels[d][0].name.clone() }) }
+            assert firsts == ["/pricing", "-", "google.com", "x", "GB", "Chrome", "macOS", "Desktop", "/pricing", "/pricing"]
 
             let asked = http.call(.Post, "/api/stats/${info.id}", LOCAL, r#"{"points":[0],"to":4000000000,"before":0,"filters":[{"by":"country","value":"GB"}]}"#)
             assert asked.status == 200
+            // A goal is counted as soon as it is saved.
+            assert http.call(.Patch, "/api/sites/${info.id}", "$LOCAL$JSON", r#"{"goals":[{"name":"Prices","steps":[{"by":"page","value":"/pri*"},{"by":"event","value":"signup"}]}]}"#).status == 204
+            let counted = http.call(.Post, "/api/stats/${info.id}", LOCAL, r#"{"points":[0],"to":4000000000,"before":0,"clock":[{"at":0,"offset":-18000}]}"#)
+            assert body_text(counted).contains("\"goals\":[[1,0]]")
             assert body_text(asked).contains("\"views\":1")
             assert std.sync.Shared.with_mutex(shared, { mut st => st.save_all() }).is_empty()
         }
         let again = open_state("/data")?
         assert again.sites.len() == 1 && again.sites[0].store.len() == 1
+        assert again.sites[0].info.goals[0].name == "Prices" && again.sites[0].info.goals[0].steps.len() == 2
     }
 }
 
@@ -107,13 +112,16 @@ test "bad questions are refused, never a crash" {
                 "", "{}", "[]", r#"{"points":[],"to":5,"before":0}"#, r#"{"points":[5,5],"to":9,"before":0}"#,
                 r#"{"points":[5],"to":4,"before":0}"#, r#"{"points":[5],"to":9,"before":6}"#, r#"{"points":[-1],"to":9,"before":0}"#,
                 r#"{"points":[1],"to":9,"before":0,"limit":201}"#, r#"{"points":[1],"to":99999999999,"before":0}"#,
+                r#"{"points":[1],"to":9,"before":0,"clock":[{"at":0,"offset":90000}]}"#, r#"{"points":[1],"to":9,"before":0,"clock":[{"at":5,"offset":0},{"at":5,"offset":0}]}"#,
                 r#"{"points":[1],"to":9,"before":0,"filters":[{"by":"nothing","value":""}]}"#,
             ] { assert http.call(.Post, "/api/stats/$id", LOCAL, q).status == 400 }
             assert http.call(.Post, "/api/stats/none", LOCAL, r#"{"points":[1],"to":9,"before":0}"#).status == 404
             assert http.call(.Post, "/api/sites", LOCAL, r#"{"name":"x"}"#).status == 415
             assert http.call(.Post, "/api/sites", "$LOCAL$JSON", r#"{"name":"  "}"#).status == 400
             assert http.call(.Patch, "/api/sites/$id", LOCAL, r#"{"keep_days":30}"#).status == 415
-            for c in ["{}", r#"{"keep_days":-1}"#, r#"{"keep_days":3651}"#] {
+            for c in ["{}", r#"{"keep_days":-1}"#, r#"{"keep_days":3651}"#, r#"{"goals":[{"name":" ","steps":[{"by":"page","value":"/"}]}]}"#,
+                r#"{"goals":[{"name":"a","steps":[]}]}"#, r#"{"goals":[{"name":"a","steps":[{"by":"country","value":"GB"}]}]}"#, r#"{"goals":[{"name":"a","steps":[{"by":"page","value":""}]}]}"#,
+                r#"{"keep_days":3651,"goals":[]}"#] {
                 assert http.call(.Patch, "/api/sites/$id", "$LOCAL$JSON", c).status == 400
             }
             assert http.call(.Patch, "/api/sites/$id", "$LOCAL$JSON", r#"{"keep_days":30}"#).status == 204

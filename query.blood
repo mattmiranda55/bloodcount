@@ -8,8 +8,12 @@
 /// visitors for just those names, sharing one set of bits between cores.
 namespace bloodcount
 
-/// Also a panel, but its names come from the `PAGE` dictionary.
+/// The first and last page of a visit. Also panels, but their names come from the `PAGE` dictionary.
 pub const ENTRY: u64 = 8
+pub const EXIT: u64 = 9
+
+@inline
+priv fn dict_for(dim: u64) -> u64 { if dim >= ENTRY { PAGE } else { dim } }
 
 @derive(Eq, Show)
 pub struct Filter { pub dim: u64, pub value: str }
@@ -103,14 +107,14 @@ priv fn Shared64.has(b: Shared64, at: u64) -> bool { b.words[at >> 6].load(.Rela
 /// The same for a single core.
 struct Once { seen: Vec<u64> }
 
-priv fn Once.new(size: u64) -> Once { Once { seen: Vec.filled(size / 64 + 1, 0) } }
+fn Once.new(size: u64) -> Once { Once { seen: Vec.filled(size / 64 + 1, 0) } }
 
-priv fn Once.clear(mut o: Once) {
+fn Once.clear(mut o: Once) {
     for i in 0..o.seen.len() { o.seen[i] = 0 }
 }
 
 @inline
-priv fn Once.first(mut o: Once, at: u64) -> bool {
+fn Once.first(mut o: Once, at: u64) -> bool {
     let bit = 1u64 << (at & 63)
     let was = o.seen[at >> 6]
     o.seen[at >> 6] = was | bit
@@ -148,7 +152,7 @@ priv fn chosen(s: Store, span: Span, filters: [Filter]) -> Option<Vec<u8>> needs
     let wants: Vec<u32> = []
     let hits: Vec<Shared64> = []
     for f in filters {
-        let .Some(want) = s.dicts[if f.dim == ENTRY { PAGE } else { f.dim }].lookup(f.value) else {
+        let .Some(want) = s.dicts[dict_for(f.dim)].lookup(f.value) else {
             return .Some(Vec.filled(span.visits, 0))
         }
         wants.push(want)
@@ -190,7 +194,7 @@ priv fn chosen(s: Store, span: Span, filters: [Filter]) -> Option<Vec<u8>> needs
 /// The column holding a dimension that is fixed per visit.
 @inline
 priv fn codes_of(s: Store, dim: u64) -> [u32] from { s } {
-    if dim == ENTRY { s.visit_entry.view_of() } else { s.visit_facts[dim - SOURCE].view_of() }
+    if dim == ENTRY { s.visit_entry.view_of() } else if dim == EXIT { s.visit_exit.view_of() } else { s.visit_facts[dim - SOURCE].view_of() }
 }
 
 @inline
@@ -268,9 +272,9 @@ priv fn read_visits(s: Store, span: Span, rows: [RowsPart], people: Shared64, lo
         if people.first(s.visit_visitor[span.base + lo + k].to_u64()) { part.totals.visitors += 1 }
     }
     if names {
-        for d in SOURCE..=ENTRY {
+        for d in SOURCE..=EXIT {
             let codes = codes_of(s, d)[span.base + lo..span.base + hi]
-            let counts: Vec<u32> = Vec.filled(s.dicts[if d == ENTRY { PAGE } else { d }].len(), 0)
+            let counts: Vec<u32> = Vec.filled(s.dicts[dict_for(d)].len(), 0)
             for k in 0..codes.len { counts[codes[k].to_u64()] += part.alive[k].to_u32() }
             part.counts.push(counts)
         }
@@ -338,7 +342,7 @@ priv fn count_visitors(s: Store, span: Span, keep: Option<Vec<u8>>, visits: [Vis
         let found = no_tallies(boards)
         let alive = visits[c.0].alive.view_of()
         let first = span.base + c.0 * span.grain.visits
-        for d in SOURCE..=ENTRY {
+        for d in SOURCE..=EXIT {
             let codes = codes_of(s, d)
             for k in 0..alive.len {
                 if alive[k] != 0 { boards[d].tally(mut found[d], codes[first + k], s.visit_visitor[first + k].to_u64(), people) }
@@ -415,16 +419,16 @@ priv fn work_out(s: Store, span: Span, cuts: [u64], at: [u32], filters: [Filter]
     if !names { return out }
 
     let boards: Vec<Board> = []
-    for d in 0..=ENTRY {
-        let counts: Vec<u32> = Vec.filled(s.dicts[if d == ENTRY { PAGE } else { d }].len(), 0)
+    for d in 0..=EXIT {
+        let counts: Vec<u32> = Vec.filled(s.dicts[dict_for(d)].len(), 0)
         if d == PAGE { for r in rows { add_counts(mut counts, r.pages.view_of()) } }
         else if d == EVENT { for r in rows { add_counts(mut counts, r.events.view_of()) } }
         else { for v in visits { add_counts(mut counts, v.counts[d - SOURCE].view_of()) } }
         boards.push(board_of(s, counts.view_of(), limit, d == EVENT || d == CAMPAIGN))
     }
     let visitors = count_visitors(s, span, keep, visits.view_of(), boards.view_of())
-    for d in 0..=ENTRY {
-        let names_of = s.dicts[if d == ENTRY { PAGE } else { d }]
+    for d in 0..=EXIT {
+        let names_of = s.dicts[dict_for(d)]
         let list: Vec<Row> = []
         for k in 0..boards[d].best.len() {
             let (code, n) = boards[d].best[k]

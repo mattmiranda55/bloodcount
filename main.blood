@@ -140,6 +140,11 @@ priv fn demo(args: [str], dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.R
     let state = open_state(dir)?
     let info = state.create("Demo (made-up traffic)", "demo.example")?
     let at = state.sites.len() - 1
+    state.set_goals(at, [
+        Goal { name: "Newsletter", steps: [Step { by: "event", value: "newsletter" }] },
+        Goal { name: "Pricing to signup", steps: [Step { by: "page", value: "/pricing" }, Step { by: "event", value: "signup" }] },
+        Goal { name: "Docs, blog, download", steps: [Step { by: "page", value: "/docs*" }, Step { by: "page", value: "/blog*" }, Step { by: "event", value: "download" }] },
+    ])?
     state.sites[at].log.set_pack_at(PACK_AT * 5)
     fill(mut state.sites[at], events, days, seconds_now(), pages)?
     std.sys.Stdio.eprintln("bloodcount: added site ${info.id} with $events events")

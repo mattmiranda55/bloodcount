@@ -45,6 +45,14 @@ pub const INDEX_HTML: str = r###"<!doctype html>
       <div class="table-box" id="trend-table" hidden></div>
     </section>
     <div class="panels" id="panels"></div>
+    <section class="wide" aria-labelledby="goals-title">
+      <div class="head"><h2 id="goals-title">Goals</h2><button type="button" id="add-goal">Add goal</button></div>
+      <div class="goals" id="goals"></div>
+    </section>
+    <section class="wide" aria-labelledby="returning-title">
+      <h2 id="returning-title">Returning visitors</h2>
+      <div id="returning"></div>
+    </section>
   </div>
   <p class="foot" id="foot"></p>
 </main>
@@ -76,6 +84,21 @@ pub const INDEX_HTML: str = r###"<!doctype html>
       <div class="row"><input id="confirm" autocomplete="off"><button type="submit" class="danger" id="delete" disabled>Delete site</button></div>
     </form>
   </details>
+</dialog>
+<dialog id="goal">
+  <h2 id="goal-title"></h2>
+  <form id="goal-form">
+    <label>Name<input id="goal-name" required maxlength="100" placeholder="Signed up" autocomplete="off"></label>
+    <fieldset>
+      <legend>What visitors should do, in this order</legend>
+      <div id="goal-steps"></div>
+      <button type="button" id="add-step">Add step</button>
+    </fieldset>
+    <p class="note">They can do other things in between. End with <code>*</code> to match everything that starts the same, like <code>/blog/*</code>.</p>
+    <p class="error" id="goal-error" role="alert" hidden></p>
+    <div class="row"><button type="submit" class="main">Save goal</button><button type="button" id="close-goal">Cancel</button><button type="button" class="danger" id="delete-goal">Delete goal</button></div>
+  </form>
+  <datalist id="known-page"></datalist><datalist id="known-event"></datalist>
 </dialog>
 <div class="tip" id="tip" hidden></div>
 <script src="/app.js"></script>
@@ -120,6 +143,8 @@ try { regions = new Intl.DisplayNames(undefined, { type: "region" }); } catch { 
 function country(code) {
   try { return regions.of(code); } catch { return code; }
 }
+/** Keeps a decimal for small shares, where it matters. */
+const share = (a, b) => (!b ? "0%" : a && a / b < 0.0995 ? `${Math.max(0.1, Math.round((a / b) * 1000) / 10)}%` : percent(a / b));
 const plural = (n, one, many) => `${whole.format(n)} ${n === 1 ? one : many}`;
 
 const DIMS = {
@@ -132,8 +157,9 @@ const DIMS = {
   system: { title: "Systems", counts: "Visits", index: 6 },
   device: { title: "Devices", counts: "Visits", index: 7 },
   entry: { title: "Entry pages", counts: "Visits", index: 8 },
+  exit: { title: "Exit pages", counts: "Visits", index: 9 },
 };
-const PANELS = [["page", "entry"], ["source", "campaign"], ["country"], ["browser", "system", "device"], ["event"]];
+const PANELS = [["page", "entry", "exit"], ["source", "campaign"], ["country"], ["browser", "system", "device"], ["event"]];
 const nameOf = (dim, value) => (value === "" ? DIMS[dim].blank || "Unknown" : dim === "country" ? country(value) : value);
 
 const FIGURES = [
@@ -183,6 +209,22 @@ function dateText(at, unit, long) {
   return long && unit === "week" ? `Week from ${text}` : text;
 }
 
+const offsetAt = (at) => -new Date(at * 1000).getTimezoneOffset() * 60;
+/** How far the reader's clock is from UTC over a range, with the second of each change. */
+function clock(from, to) {
+  const out = [{ at: 0, offset: offsetAt(from) }];
+  for (let a = from; a < to; a += 7 * DAY) {
+    let lo = a, hi = Math.min(to, a + 7 * DAY);
+    if (offsetAt(lo) === offsetAt(hi)) continue;
+    while (hi - lo > 1) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (offsetAt(mid) === offsetAt(a)) lo = mid; else hi = mid;
+    }
+    out.push({ at: hi, offset: offsetAt(hi) });
+  }
+  return out.slice(-60);
+}
+
 // ---- state, kept in the address so a view can be bookmarked ----
 const state = { sites: [], site: "", range: "30d", from: "", until: "", filters: [], metric: "visitors", tabs: {}, open: {}, table: false, data: null, span: null };
 
@@ -221,7 +263,7 @@ async function load(quiet) {
   const range = span(), { points, to } = range;
   try {
     const data = await call(`/api/stats/${encodeURIComponent(state.site)}`, sendJson("POST", {
-      points, to, before: Math.max(0, points[0] - (to - points[0])), limit: 50, filters: state.filters,
+      points, to, before: Math.max(0, points[0] - (to - points[0])), limit: 50, filters: state.filters, clock: clock(points[0], to),
     }));
     if (mine !== asked) return;
     state.data = data;
@@ -276,7 +318,7 @@ function setDates() {
 
 /** Redraws without losing the reader's place on the keyboard. */
 function draw() {
-  const held = [$("figures"), $("panels")].find((box) => box.contains(document.activeElement));
+  const held = [$("figures"), $("panels"), $("goals"), $("returning")].find((box) => box.contains(document.activeElement));
   const place = held ? [...held.querySelectorAll("button")].indexOf(document.activeElement) : -1;
   drawAll();
   if (held) held.querySelectorAll("button")[place]?.focus({ preventScroll: true });
@@ -304,7 +346,9 @@ function drawAll() {
       : el("div", { className: "figure" }, ...kids);
   }));
   drawTrend(now.points);
-  $("panels").replaceChildren(...PANELS.map((dims) => panel(dims, now.panels)));
+  $("panels").replaceChildren(...PANELS.map((dims) => panel(dims, now.panels)), hoursPanel());
+  drawGoals();
+  drawReturning();
   $("foot").textContent = `${plural(events, "event", "events")} stored. This page’s numbers took ${(micros / 1000).toFixed(micros < 10000 ? 1 : 0)} ms to work out.`;
 }
 
@@ -335,6 +379,89 @@ function panel(dims, panels) {
       state.open[dim] ? "Show fewer" : `Show ${rows.length === 50 ? "top 50" : `all ${rows.length}`}`));
   }
   return box;
+}
+
+/** Average page views in each hour of the week. */
+function hoursPanel() {
+  const { insights } = state.data, { points, to } = state.span;
+  const box = el("section", { className: "panel", ariaLabel: "Busiest hours" }, el("div", { className: "tabs" }, el("h2", {}, "Busiest hours")));
+  if (!insights.hours.some(Boolean)) { box.append(el("p", { className: "none" }, "Nothing in this range.")); return box; }
+  // A range rarely has the same number of each weekday, so totals would favour some days.
+  const times = new Array(168).fill(0);
+  const from = Math.max(points[0], insights.returning.length ? insights.returning[0].at : 0);
+  for (let at = from; at < to; at += 3600) {
+    const d = new Date(at * 1000);
+    times[d.getDay() * 24 + d.getHours()]++;
+  }
+  const means = insights.hours.map((n, i) => n / Math.max(1, times[i]));
+  const most = Math.max(...means);
+  const dayName = (d, style) => new Date(2023, 0, 1 + d).toLocaleDateString([], { weekday: style });
+  const hourName = (h) => new Date(2023, 0, 1, h).toLocaleTimeString([], { hour: "numeric" });
+  const table = el("table", { className: "hours" },
+    el("caption", { className: "hide" }, "Average page views in each hour of the week"),
+    el("thead", {}, el("tr", {}, el("td"), ...[0, 6, 12, 18].map((h) => el("th", { colSpan: 6, scope: "colgroup" }, hourName(h))))),
+    el("tbody", {}, ...[1, 2, 3, 4, 5, 6, 0].map((d) => el("tr", {}, el("th", { scope: "row" }, dayName(d, "short")),
+      ...Array.from({ length: 24 }, (_, h) => {
+        const mean = means[d * 24 + h];
+        const cell = el("td", {}, el("span", { className: "hide" }, mean < 10 ? mean.toFixed(1) : whole.format(Math.round(mean))));
+        if (mean) cell.style.background = `color-mix(in oklab, var(--blood) ${Math.round(8 + (92 * mean) / most)}%, var(--page))`;
+        cell.onpointerenter = () => {
+          const r = cell.getBoundingClientRect();
+          showTip(r.right, r.top, `${dayName(d, "long")}, ${hourName(h)} to ${hourName((h + 1) % 24)}`, [[cell.textContent, "page views on average"]]);
+        };
+        return cell;
+      })))));
+  table.onpointerleave = hideTip;
+  const top = means.indexOf(most);
+  box.append(table, el("p", { className: "none" }, `Busiest on ${dayName(Math.floor(top / 24), "long")}s at ${hourName(top % 24)}.`));
+  return box;
+}
+
+const stepText = (s) => (s.by === "event" ? `Event: ${s.value}` : `Viewed ${s.value}`);
+function drawGoals() {
+  const { goals, insights, now } = state.data, all = now.totals.visitors;
+  $("goals").replaceChildren(...goals.map((g, i) => {
+    const counts = insights.goals[i], done = counts[counts.length - 1];
+    return el("section", { className: "panel", ariaLabel: g.name },
+      el("div", { className: "head" }, el("h3", {}, g.name), el("button", { type: "button", className: "quiet", ariaLabel: `Edit ${g.name}`, onclick: () => openGoal(i) }, "Edit")),
+      el("p", { className: "was" }, `${share(done, all)} of visitors did this`),
+      el("div", { className: "cols" }, el("span"), el("span", {}, "Visitors"), el("span", {}, "Kept")),
+      ...[{ text: "All visitors", n: all }, ...g.steps.map((s, k) => ({ text: stepText(s), n: counts[k], of: k ? counts[k - 1] : all }))].map((r) => {
+        const bar = el("i");
+        bar.style.width = `${all ? (r.n / all) * 100 : 0}%`;
+        return el("div", { className: "item", title: r.text }, el("span", { className: "name" }, bar, el("span", {}, r.text)),
+          el("span", { className: "n" }, count(r.n)), el("span", { className: "n" }, r.of === undefined ? "" : share(r.n, r.of)));
+      }));
+  }));
+  if (!goals.length) $("goals").append(el("p", { className: "none" }, "Pick a page or event that matters, like a signup, and see how many visitors get there. Add steps to see where they drop off."));
+}
+
+const BACK = [1, 2, 3, 4, 5, 6, 7, 14, 21, 28];
+function drawReturning() {
+  const days = state.data.insights.returning.filter((d) => d.visitors);
+  if (!days.some((d) => d.back.length)) {
+    $("returning").replaceChildren(el("p", { className: "none" }, days.length ? "Pick a longer range to see how many new visitors come back." : "Nobody new in this range."));
+    return;
+  }
+  const rows = [...days].reverse().map((d) => ({ name: dateText(d.at, "day", true), visitors: d.visitors, cells: BACK.map((n) => (d.back.length < n ? null : [d.back[n - 1], d.visitors])) }));
+  const total = BACK.map((n) => {
+    const known = days.filter((d) => d.back.length >= n);
+    return known.length ? [known.reduce((a, d) => a + d.back[n - 1], 0), known.reduce((a, d) => a + d.visitors, 0)] : null;
+  });
+  const most = Math.max(...[...rows.flatMap((r) => r.cells), ...total].filter(Boolean).map(([a, b]) => a / b)) || 1;
+  const line = (r) => el("tr", {}, el("th", { scope: "row" }, r.name), el("td", {}, count(r.visitors)), ...r.cells.map((c) => {
+    if (!c) return el("td");
+    const cell = el("td", { title: `${whole.format(c[0])} of ${plural(c[1], "visitor", "visitors")}` }, share(...c));
+    if (c[0]) cell.style.background = `color-mix(in oklab, var(--blood) ${Math.round(4 + (41 * c[0]) / c[1] / most)}%, var(--page))`;
+    return cell;
+  }));
+  const shown = state.open.returning ? rows : rows.slice(0, 7);
+  $("returning").replaceChildren(
+    el("p", { className: "was" }, "Of the visitors first seen on a day, how many were active again that many days later. Everyone gets a new number every 30 days for privacy, so nobody is followed for longer, and regulars look new right after a change."),
+    el("div", { className: "wide-table" }, el("table", { className: "returning" },
+      el("thead", {}, el("tr", {}, el("th", {}, "First seen"), el("th", {}, "New visitors"), ...BACK.map((n) => el("th", {}, `Day ${n}`)))),
+      el("tbody", {}, line({ name: "All days", visitors: days.reduce((a, d) => a + d.visitors, 0), cells: total }), ...shown.map(line)))));
+  if (rows.length > 7) $("returning").append(el("button", { type: "button", className: "more", onclick: () => { state.open.returning = !state.open.returning; draw(); } }, state.open.returning ? "Show fewer" : `Show all ${rows.length} days`));
 }
 
 /** The gap between grid lines: the smallest round number that needs at most five of them. */
@@ -465,6 +592,59 @@ function openSetup() {
   $("keep").value = site.keep_days;
   $("setup").showModal();
 }
+
+// ---- goals ----
+let editing = -1;
+function addStep(step, focus) {
+  const input = el("input", { required: true, maxLength: 400, value: step.value, ariaLabel: "Page or event name", autocomplete: "off" });
+  const by = el("select", { ariaLabel: "Kind of step" }, el("option", { value: "page" }, "Views page"), el("option", { value: "event" }, "Triggers event"));
+  const suit = () => { input.setAttribute("list", `known-${by.value}`); input.placeholder = by.value === "page" ? "/pricing" : "signup"; };
+  by.value = step.by;
+  by.onchange = suit;
+  suit();
+  const row = el("div", { className: "step" }, by, input, el("button", { type: "button", ariaLabel: "Remove step", onclick: () => { row.remove(); countSteps(); $("add-step").focus(); } }, "✕"));
+  $("goal-steps").append(row);
+  countSteps();
+  if (focus) input.focus();
+}
+function countSteps() {
+  const rows = $("goal-steps").children;
+  $("add-step").disabled = rows.length >= 8;
+  for (const r of rows) r.lastChild.disabled = rows.length === 1;
+}
+function openGoal(i) {
+  const goal = state.data.goals[i] || { name: "", steps: [{ by: "page", value: "" }] };
+  editing = i;
+  $("goal-title").textContent = i < 0 ? "Add a goal" : "Edit goal";
+  $("delete-goal").hidden = i < 0;
+  $("goal-error").hidden = true;
+  $("goal-name").value = goal.name;
+  $("goal-steps").replaceChildren();
+  goal.steps.forEach((s) => addStep(s));
+  for (const by of ["page", "event"]) $(`known-${by}`).replaceChildren(...state.data.now.panels[DIMS[by].index].map((r) => el("option", { value: r.name })));
+  $("goal").showModal();
+}
+async function saveGoals(goals) {
+  try {
+    await call(`/api/sites/${encodeURIComponent(state.site)}`, sendJson("PATCH", { goals }));
+    $("goal").close();
+  } catch (err) {
+    $("goal-error").textContent = `Couldn’t save that: ${err.message}.`;
+    $("goal-error").hidden = false;
+  }
+}
+$("add-goal").onclick = () => { if (state.data) openGoal(-1); };
+$("add-step").onclick = () => addStep({ by: "page", value: "" }, true);
+$("close-goal").onclick = () => $("goal").close();
+$("goal").addEventListener("close", () => load(true));
+$("goal-form").onsubmit = (e) => {
+  e.preventDefault();
+  const steps = [...$("goal-steps").children].map((r) => ({ by: r.children[0].value, value: r.children[1].value.trim() }));
+  const goal = { name: $("goal-name").value.trim(), steps };
+  saveGoals(editing < 0 ? [...state.data.goals, goal] : state.data.goals.map((g, i) => (i === editing ? goal : g)));
+};
+$("delete-goal").onclick = () => saveGoals(state.data.goals.filter((_, i) => i !== editing));
+
 async function start(prefer) {
   state.sites = await call("/api/sites");
   const wanted = prefer || state.site;
@@ -642,6 +822,27 @@ thead th { color: var(--soft); position: sticky; top: 0; background: var(--page)
 .more { margin-top: 6px; }
 .none { color: var(--soft); padding: 10px 0; }
 
+.wide { border-top: 1px solid var(--rule); margin-top: 30px; padding-top: 18px; }
+.was { color: var(--soft); font-size: 13px; }
+.goals { display: grid; grid-template-columns: 1fr 1fr; gap: 24px 40px; padding-top: 10px; }
+.goals > .none { grid-column: 1 / -1; padding-top: 0; max-width: 70ch; }
+.goals h3 { margin: 0; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+.quiet { border-color: transparent; color: var(--soft); background: none; margin-right: -12px; }
+div.item:hover .name i { background: var(--bar); }
+
+.hours { table-layout: fixed; border-collapse: separate; border-spacing: 2px; margin: 6px 0 0 -2px; font-size: 13px; color: var(--soft); }
+.hours th, .hours td { border: 0; padding: 0; text-align: left; position: relative; }
+.hours thead td, .hours tbody th { width: 42px; }
+.hours tbody td { height: 26px; border-radius: 3px; background: var(--raised); }
+.hours tbody td:hover { outline: 2px solid var(--ink); }
+
+#returning .was { max-width: 90ch; margin: 2px 0 12px; }
+.wide-table { overflow-x: auto; }
+.returning { min-width: 760px; border-collapse: separate; border-spacing: 2px; }
+.returning th, .returning td { border: 0; border-radius: 3px; white-space: nowrap; }
+.returning tbody th { text-align: left; padding-left: 0; }
+.returning tbody tr:first-child > * { font-weight: 600; }
+
 .foot { color: var(--soft); font-size: 13px; padding-block: 30px 40px; }
 .tip { position: fixed; z-index: 5; pointer-events: none; background: var(--ink); color: var(--page); border-radius: 6px; padding: 8px 12px; font-size: 13px; max-width: 280px; }
 .tip b { font-size: 15px; font-variant-numeric: tabular-nums; }
@@ -656,6 +857,14 @@ dialog::backdrop { background: rgb(20 8 8 / .5); }
 dialog h2 { font-size: 19px; margin-bottom: 12px; }
 form { display: grid; gap: 12px; }
 form label { display: grid; gap: 4px; }
+fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+legend { padding: 0; margin-bottom: 4px; }
+.step { display: flex; gap: 8px; margin-bottom: 8px; }
+.step select { flex: none; }
+.step input { min-width: 0; }
+#goal .note { margin: 0; }
+#goal .error { padding: 0; }
+#delete-goal { margin-left: auto; }
 input { width: 100%; }
 pre { margin-block: 14px; padding: 14px; background: var(--raised); border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.5 ui-monospace, monospace; }
 code { font: .92em ui-monospace, monospace; }
@@ -675,7 +884,7 @@ details form { margin-top: 12px; }
   .figure { padding-inline: 12px; }
   .figure:nth-child(odd) { border-left: 0; padding-left: 0; }
   .figure:nth-child(n + 3) { border-top: 1px solid var(--rule); }
-  .panels { grid-template-columns: minmax(0, 1fr); }
+  .panels, .goals { grid-template-columns: minmax(0, 1fr); }
   .plot { height: 210px; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }

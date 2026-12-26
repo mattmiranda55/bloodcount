@@ -28,16 +28,16 @@ struct NewSite { name: str, domain: str = "" }
 struct Choice { by: str, value: str }
 
 @derive(std.Json)
-struct Question { points: Vec<u32>, to: u32, before: u32, limit: u64 = 10, filters: Vec<Choice> = [] }
+struct Question { points: Vec<u32>, to: u32, before: u32, limit: u64 = 10, filters: Vec<Choice> = [], clock: Vec<Shift> = [] }
 
 @derive(std.Json)
-struct Reply { now: Answer, before: Totals, live: u64, events: u64, micros: u64 }
+struct Reply { now: Answer, before: Totals, insights: Insights, goals: Vec<Goal>, live: u64, events: u64, micros: u64 }
 
 @derive(std.Json)
 struct SiteRow { id: str, name: str, domain: str, events: u64, keep_days: u64, oldest: u32 }
 
 @derive(std.Json)
-struct SiteChange { keep_days: u64 }
+struct SiteChange { keep_days: Option<u64> = .None, goals: Option<Vec<Goal>> = .None }
 
 @derive(std.Json)
 struct Problem { error: str }
@@ -96,7 +96,7 @@ priv fn receive(front: Front, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, req
     })
 }
 
-const DIM_NAMES: [str; 9] = ["page", "event", "source", "campaign", "country", "browser", "system", "device", "entry"]
+const DIM_NAMES: [str; 10] = ["page", "event", "source", "campaign", "country", "browser", "system", "device", "entry", "exit"]
 
 priv fn dim_named(name: str) -> Option<u64> {
     for d in 0..DIM_NAMES.len {
@@ -120,13 +120,37 @@ priv fn stats(st: State, id: str, body: [u8], now: u32) -> http.Response needs {
         let .Some(dim) = dim_named(c.by) else { return problem(400, "unknown filter") }
         filters.push(Filter { dim, value: c.value.clone() })
     }
+    if q.clock.is_empty() { q.clock.push(Shift { at: 0, offset: 0 }) }
+    if q.clock.len() > 64 { return problem(400, "too many clock changes") }
+    for i in 0..q.clock.len() {
+        if q.clock[i].offset < -86_400 || q.clock[i].offset > 86_400 || (i > 0 && q.clock[i].at <= q.clock[i - 1].at) {
+            return problem(400, "not a valid clock")
+        }
+    }
     let began = std.sys.Clock.now()
     let store = st.sites[at].store
     let before = headline(store, q.before, q.points[0], filters.view_of())
+    let more = insights(store, q.points[0], q.to, q.clock.view_of(), st.sites[at].info.goals.view_of(), filters.view_of())
     let answered = answer(store, Ask { points: q.points.clone(), to: q.to, filters, limit: q.limit })
     let here = live(store, live_since(now)).visitors
     let micros = (std.sys.Clock.now() - began) / 1000
-    http.Response.json(200, Reply { now: answered, before, live: here, events: store.len(), micros })
+    http.Response.json(200, Reply { now: answered, before, insights: more, goals: st.sites[at].info.goals.clone(), live: here, events: store.len(), micros })
+}
+
+const MOST_GOALS: u64 = 20
+
+/// What is wrong with a list of goals, if anything.
+priv fn bad_goals(goals: Vec<Goal>) -> Option<str> {
+    if goals.len() > MOST_GOALS { return .Some("a site can have at most $MOST_GOALS goals") }
+    for g in goals {
+        if g.name.trim().is_empty() || g.name.len() > 200 { return .Some("a goal needs a short name") }
+        if g.steps.is_empty() || g.steps.len() > MOST_STEPS { return .Some("a goal needs 1 to $MOST_STEPS steps") }
+        for t in g.steps {
+            if t.by != "page" && t.by != "event" { return .Some("a step is a page or an event") }
+            if t.value.is_empty() || t.value.len() > 500 { return .Some("each step needs a page or an event") }
+        }
+    }
+    .None
 }
 
 /// Stops at 0, for a computer that starts up without knowing the date.
@@ -241,8 +265,14 @@ priv fn respond(mut st: State, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, re
             if !is_json(req) { return problem(415, "send JSON") }
             let .Some(at) = st.find(id) else { return problem(404, "no such site") }
             let c = std.json.decode_bytes<SiteChange>(req.body_bytes()) catch { std.json.Bad { .. } => return problem(400, "not a valid change") }
-            if c.keep_days > MOST_DAYS { return problem(400, "keep at most $MOST_DAYS days, or 0 for everything") }
-            try { st.keep(at, c.keep_days)?; http.Response.empty(204) } catch { std.sys.IoError { path, .. } => failed("could not write $path") }
+            if c.keep_days.is_none() && c.goals.is_none() { return problem(400, "nothing to change") }
+            if c.keep_days is .Some(days) && days > MOST_DAYS { return problem(400, "keep at most $MOST_DAYS days, or 0 for everything") }
+            if c.goals is .Some(goals) && bad_goals(goals) is .Some(why) { return problem(400, why) }
+            try {
+                if c.keep_days is .Some(days) { st.keep(at, days)? }
+                if c.goals is .Some(goals) { st.set_goals(at, goals)? }
+                http.Response.empty(204)
+            } catch { std.sys.IoError { path, .. } => failed("could not write $path") }
         }
         R_DELETE => {
             let .Some(at) = st.find(id) else { return problem(404, "no such site") }

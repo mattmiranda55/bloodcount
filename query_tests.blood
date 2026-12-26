@@ -1,13 +1,16 @@
 namespace bloodcount
 
 /// Scrambled but repeatable traffic, with enough overlap for visits to span chart points.
-fn traffic(seed: u64, n: u64) -> Store {
+fn traffic(seed: u64, n: u64) -> Store { spread(seed, n, 900) }
+
+/// The same with up to `gap` seconds between events.
+fn spread(seed: u64, n: u64, gap: u64) -> Store {
     let s = Store.new(seed)
     let x = seed * 2 + 1
     let ts: u32 = 1_700_000_000
     for _ in 0..n {
         x = std.hash.wymix(x, 0x9E3779B97F4A7C15) | 1
-        ts += (x % 900).to_u32()
+        ts += (x % gap).to_u32()
         let who = (x >> 12) % 23
         s.add(Hit {
             ts, visitor: who + 1,
@@ -26,6 +29,11 @@ fn text_at(s: Store, d: u64, i: u64) -> str {
     if d == PAGE { s.dicts[PAGE].text(s.page[i].to_u64()) }
     else if d == EVENT { s.dicts[EVENT].text(s.event[i].to_u64()) }
     else if d == ENTRY { s.dicts[PAGE].text(s.visit_entry[visit].to_u64()) }
+    else if d == EXIT {
+        let last = i
+        for j in i..s.len() { if s.visit[j] == s.visit[i] { last = j } }
+        s.dicts[PAGE].text(s.page[last].to_u64())
+    }
     else { s.dicts[d].text(s.visit_facts[d - SOURCE][visit].to_u64()) }
 }
 
@@ -95,7 +103,7 @@ test "every number matches a slow and obvious recount" (seed: u64) {
         for k in 0..6 { points.push(from + (to - from) / 6 * k.to_u32()) }
         let sets: Vec<Vec<Filter>> = [
             [], [Filter { dim: PAGE, value: "/p3" }], [Filter { dim: EVENT, value: "e1" }], [Filter { dim: SOURCE, value: "s2" }],
-            [Filter { dim: ENTRY, value: "/p1" }], [Filter { dim: COUNTRY, value: "C2" }, Filter { dim: PAGE, value: "/p4" }],
+            [Filter { dim: ENTRY, value: "/p1" }], [Filter { dim: EXIT, value: "/p2" }], [Filter { dim: COUNTRY, value: "C2" }, Filter { dim: PAGE, value: "/p4" }],
             [Filter { dim: DEVICE, value: "nothing" }],
         ]
         for filters in sets {
@@ -115,7 +123,7 @@ test "every number matches a slow and obvious recount" (seed: u64) {
                 let want = slow_totals(s, inside.view_of())
                 assert got.points[p] == Point { at: points[p], views: want.views, visitors: want.visitors }
             }
-            for d in 0..=ENTRY {
+            for d in 0..=EXIT {
                 let want = slow_panel(s, rows.view_of(), d)
                 assert got.panels[d].len() == want.len()
                 for k in 0..got.panels[d].len() {
@@ -135,7 +143,7 @@ test "panels keep only the leaders" {
         let all = answer(s, ask)
         ask.limit = 3
         let few = answer(s, ask)
-        for d in 0..=ENTRY {
+        for d in 0..=EXIT {
             assert few.panels[d].len() == std.num.min(3u64, all.panels[d].len())
             for k in 0..few.panels[d].len() { assert few.panels[d][k] == all.panels[d][k] }
         }

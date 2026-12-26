@@ -140,6 +140,7 @@ pub fn decode_pack(mut s: Store, b: [u8], path: str) fails { Damaged } {
     at = take_u32s(mut s.visit_visitor, b, at, visits)
     at = take_u32s(mut s.visit_entry, b, at, visits)
     for d in 0..DIMS - SOURCE { at = take_u32s(mut s.visit_facts[d], b, at, visits) }
+    for _ in 0..visits { s.visit_exit.push(0) }
     let first = s.ts.len()
     at = take_u32s(mut s.ts, b, at, events)
     at = take_u32s(mut s.visit, b, at, events)
@@ -150,6 +151,7 @@ pub fn decode_pack(mut s: Store, b: [u8], path: str) fails { Damaged } {
         let v = s.visit_visitor[visit.to_u64()].to_u64()
         s.last_seen[v] = s.ts[i]
         s.last_visit[v] = visit
+        s.visit_exit[visit.to_u64()] = s.page[i]
     }
 }
 

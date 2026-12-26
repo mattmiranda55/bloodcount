@@ -1,0 +1,138 @@
+namespace bloodcount
+
+fn offset_at(clock: [Shift], ts: u32) -> i64 {
+    let out = clock[0].offset
+    for c in clock { if c.at <= ts { out = c.offset } }
+    out
+}
+
+/// The day on the reader's clock, or the hour when `unit` is 3600.
+fn unit_of(clock: [Shift], ts: u32, unit: u64) -> u64 { (ts.to_i64() + offset_at(clock, ts) + 4 * 86_400).to_u64() / unit }
+
+/// When a day on the reader's clock begins, trying each offset and each clock change in turn.
+fn day_begins(clock: [Shift], day: u64) -> u32 {
+    for c in clock {
+        for ts in [((day * 86_400).to_i64() - 4 * 86_400 - c.offset).to_u32(), c.at] {
+            if ts > 0 && unit_of(clock, ts, 86_400) == day && unit_of(clock, ts - 1, 86_400) == day - 1 { return ts }
+        }
+    }
+    0
+}
+
+fn slow_hours(s: Store, rows: [u64], clock: [Shift]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(168, 0)
+    for i in rows { if s.event[i] == 0 { out[unit_of(clock, s.ts[i], 3600) % 168] += 1 } }
+    out
+}
+
+fn who_at(s: Store, i: u64) -> u32 { s.visit_visitor[s.visit[i].to_u64()] }
+
+fn slow_reach(s: Store, rows: [u64], goal: Goal) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(goal.steps.len(), 0)
+    for v in 0..s.visitor_hash.len() {
+        let done: u64 = 0
+        for i in rows {
+            if who_at(s, i).to_u64() != v || done == goal.steps.len() { continue }
+            let step = goal.steps[done]
+            let is_event = s.event[i] != 0
+            if is_event != (step.by == "event") { continue }
+            let text = text_at(s, if is_event { EVENT } else { PAGE }, i)
+            let same = if step.value.ends_with("*") { text.starts_with(step.value[0..step.value.len() - 1]) } else { text == step.value }
+            if same { out[done] += 1; done += 1 }
+        }
+    }
+    out
+}
+
+/// One line per day: when it starts, who was new, and who came back.
+fn slow_returning(s: Store, from: u32, to: u32, rows: [u64], clock: [Shift]) -> Vec<Cohort> {
+    let out: Vec<Cohort> = []
+    let first = from
+    for i in 0..s.len() { if s.ts[i] >= from { first = s.ts[i]; break } }
+    let day = unit_of(clock, first, 86_400)
+    for d in day..=unit_of(clock, to - 1, 86_400) {
+        let new: Set<u32> = Set.new()
+        let everyone: Set<u32> = Set.new()
+        for i in 0..s.len() {
+            let fresh = everyone.insert(who_at(s, i))
+            if fresh && s.ts[i] >= from && s.ts[i] < to && unit_of(clock, s.ts[i], 86_400) == d {
+                // New today; followed if any of today's rows pass the filters.
+                for j in rows { if who_at(s, j) == who_at(s, i) && unit_of(clock, s.ts[j], 86_400) == d { let _ = new.insert(who_at(s, i)) } }
+            }
+        }
+        let at = if d == day { first } else { day_begins(clock, d) }
+        let back: Vec<u64> = []
+        for n in 1..=28 {
+            let ends = day_begins(clock, d + n + 1)
+            if ends > to || (ends - 1).to_u64() / ROTATE_SECONDS != at.to_u64() / ROTATE_SECONDS { break }
+            let came: Set<u32> = Set.new()
+            for i in 0..s.len() {
+                if s.ts[i] < to && unit_of(clock, s.ts[i], 86_400) == d + n && new.contains(who_at(s, i)) { let _ = came.insert(who_at(s, i)) }
+            }
+            back.push(came.len())
+        }
+        out.push(Cohort { at, visitors: new.len(), back })
+    }
+    out
+}
+
+fn step(by: str, value: str) -> Step { Step { by: by.clone(), value: value.clone() } }
+
+test "goals, returning visitors and busy hours match a slow and obvious recount" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        // About 23 days, so many runs cross a rotation of visitor numbers.
+        let s = spread(seed + 1, 220, 18_000)
+        let from = s.ts[30] + 7
+        let to = s.ts[200] + 3
+        let mid = s.ts[120] / 3600 * 3600
+        let clocks: Vec<Vec<Shift>> = [
+            [Shift { at: 0, offset: 0 }],
+            // Clocks going forward, then back, in New York and in a zone with half hours.
+            [Shift { at: 0, offset: -18_000 }, Shift { at: mid, offset: -14_400 }, Shift { at: mid + 500_400, offset: -18_000 }],
+            [Shift { at: 0, offset: 34_200 }, Shift { at: mid, offset: 37_800 }],
+        ]
+        let goals: Vec<Goal> = [
+            Goal { name: "one", steps: [step("page", "/p3")] },
+            Goal { name: "all", steps: [step("page", "/p*"), step("event", "e*"), step("page", "/p1")] },
+            Goal { name: "same page twice", steps: [step("page", "/p2"), step("page", "/p2"), step("event", "e1")] },
+            Goal { name: "never", steps: [step("page", "/p1"), step("event", "nothing"), step("page", "/p*")] },
+            Goal { name: "long", steps: [step("page", "*"), step("page", "*"), step("page", "*"), step("page", "*"), step("page", "*"), step("page", "*"), step("page", "*"), step("event", "*")] },
+        ]
+        let sets: Vec<Vec<Filter>> = [
+            [], [Filter { dim: SOURCE, value: "s2" }],
+            [Filter { dim: PAGE, value: "/p4" }, Filter { dim: DEVICE, value: "d1" }], [Filter { dim: DEVICE, value: "no" }],
+        ]
+        for filters in sets {
+            let rows = matching(s, from, to, filters.view_of())
+            for c in 0..clocks.len() {
+                let clock = clocks[c].view_of()
+                // Also a range that ends exactly at midnight, where the last day counts as complete.
+                for end in [to, day_begins(clock, unit_of(clock, s.ts[190], 86_400))] {
+                    let inside: Vec<u64> = rows.filter { i => s.ts[i] < end }
+                    let picked = if filters.is_empty() { inside } else { matching(s, from, end, filters.view_of()) }
+                    let got = insights(s, from, end, clock, goals.view_of(), filters.view_of())
+                    for grain in [Grain { rows: 1, visits: 1 }, Grain { rows: 7, visits: 3 }] {
+                        assert insights(s, from, end, clock, goals.view_of(), filters.view_of(), grain) == got
+                    }
+                    assert got.hours == slow_hours(s, picked.view_of(), clock)
+                    for g in 0..goals.len() { assert got.goals[g] == slow_reach(s, picked.view_of(), goals[g]) }
+                    assert got.returning == slow_returning(s, from, end, picked.view_of(), clock)
+                }
+            }
+        }
+    }
+}
+
+test "an empty site or range has no insights, and all of time is not slow" {
+    provide { std.tasks.PoolTasks } {
+        let utc: Vec<Shift> = [Shift { at: 0, offset: 0 }]
+        let goals: Vec<Goal> = [Goal { name: "x", steps: [step("page", "*")] }]
+        for s in [Store.new(1), traffic(1, 20)] {
+            let got = insights(s, 0, 10, utc.view_of(), goals.view_of(), [])
+            assert got.returning.is_empty() && got.goals == [[0]] && got.hours.len() == 168
+        }
+        let s = traffic(1, 20)
+        let got = insights(s, 0, std.u32.MAX, utc.view_of(), goals.view_of(), [])
+        assert got.returning.len() < 40 && got.goals[0][0] > 0
+    }
+}

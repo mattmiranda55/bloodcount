@@ -10,6 +10,7 @@ pub struct SiteInfo {
     pub keep_days: u64 = 0,
     /// Goes up each time old events are deleted, because the rest move to a new folder.
     pub version: u64 = 0,
+    pub goals: Vec<Goal> = [],
 }
 
 pub struct Site {
@@ -182,12 +183,25 @@ pub fn State.delete(mut st: State, at: u64) needs { std.sys.Fs } fails { std.sys
 
 /// Sets how long a site keeps its events. The next `trim_all` acts on it.
 pub fn State.keep(mut st: State, at: u64, days: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let was = st.sites[at].info.keep_days
-    st.sites[at].info.keep_days = days
+    let next = st.sites[at].info.clone()
+    next.keep_days = days
     st.sites[at].tried_trim = 0
+    st.change(at, move next)?
+}
+
+pub fn State.set_goals(mut st: State, at: u64, goals: Vec<Goal>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let next = st.sites[at].info.clone()
+    next.goals = goals.clone()
+    st.change(at, move next)?
+}
+
+/// Replaces a site's settings, or leaves them as they were if they can't be saved.
+priv fn State.change(mut st: State, at: u64, move next: SiteInfo) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let was = st.sites[at].info.clone()
+    st.sites[at].info = next
     write_list(st.dir, st.sites.view_of(), "") catch {
         std.sys.IoError { path, kind } => {
-            st.sites[at].info.keep_days = was
+            st.sites[at].info = was.clone()
             fail std.sys.IoError { path, kind }
         }
     }

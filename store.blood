@@ -35,6 +35,8 @@ pub struct Store {
     /// One entry per visit.
     pub visit_visitor: Vec<u32>,
     pub visit_entry: Vec<u32>,
+    /// The page of the latest event. Worked out again when loading, not saved.
+    pub visit_exit: Vec<u32>,
     /// `visit_facts[d - SOURCE]` holds dimension `d`.
     pub visit_facts: Vec<Vec<u32>>,
     /// One entry per visitor.
@@ -53,7 +55,7 @@ pub fn Store.new(seed: u64) -> Store {
     }
     Store {
         dicts, ts: [], visit: [], page: [], event: [],
-        visit_visitor: [], visit_entry: [], visit_facts: facts,
+        visit_visitor: [], visit_entry: [], visit_exit: [], visit_facts: facts,
         visitor_hash: [], last_seen: [], last_visit: [], visitor_ids: Map.new(),
     }
 }
@@ -69,6 +71,7 @@ pub fn Store.reserve(mut s: Store, events: u64, visits: u64, visitors: u64) {
     s.event.reserve(e)
     s.visit_visitor.reserve(v)
     s.visit_entry.reserve(v)
+    s.visit_exit.reserve(v)
     for d in 0..s.visit_facts.len() { s.visit_facts[d].reserve(v) }
     s.visitor_hash.reserve(p)
     s.last_seen.reserve(p)
@@ -100,12 +103,14 @@ pub fn Store.add(mut s: Store, h: Hit) {
         s.last_visit[v] = s.visit_visitor.len().to_u32()
         s.visit_visitor.push(visitor)
         s.visit_entry.push(page)
+        s.visit_exit.push(page)
         for d in SOURCE..DIMS {
             let code = s.dicts[d].intern(h.texts[d])
             s.visit_facts[d - SOURCE].push(code)
         }
     }
     s.last_seen[v] = ts
+    s.visit_exit[s.last_visit[v].to_u64()] = page
     s.ts.push(ts)
     s.visit.push(s.last_visit[v])
     s.page.push(page)
@@ -154,6 +159,7 @@ pub fn Store.since(s: Store, cutoff: u32) -> Store {
             visits.to[visit] = visits.next
             out.visit_visitor.push(person)
             out.visit_entry.push(page)
+            out.visit_exit.push(page)
             for d in SOURCE..DIMS {
                 let code = recode(s, mut out, mut codes, d, s.visit_facts[d - SOURCE][visit])
                 out.visit_facts[d - SOURCE].push(code)
@@ -161,6 +167,7 @@ pub fn Store.since(s: Store, cutoff: u32) -> Store {
             visits.next += 1
         }
         out.last_seen[person.to_u64()] = s.ts[i]
+        out.visit_exit[visits.to[visit].to_u64()] = page
         out.last_visit[person.to_u64()] = visits.to[visit]
         out.ts.push(s.ts[i])
         out.visit.push(visits.to[visit])
