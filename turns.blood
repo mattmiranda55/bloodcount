@@ -1,0 +1,139 @@
+/// Lets questions run side by side.
+///
+/// While any question runs, the sites are lent out: their logs are on the `Desk`, where events are still saved, and the
+/// stores being read are here and can't change. Anything that changes a site first waits until it is alone, brings
+/// everything home and adds what arrived in the meantime.
+///
+/// Lock order: a turn, the state, the desk or the list of stores here, the inbox.
+namespace bloodcount
+
+pub struct Turns {
+    /// Whoever wants to be alone keeps this shut while waiting, so new questions can't keep them waiting for ever.
+    door: std.sync.Semaphore,
+    seats: std.sync.Semaphore,
+}
+
+/// More than there are threads to ask questions.
+const SEATS: u64 = 64
+
+/// Questions join others already running unless those see the sites as they were longer ago than this.
+pub const STALE_NS: u64 = 2_000_000_000
+
+/// A store that questions are reading.
+linear struct Reading { site: str, store: std.sync.Shared<Store> }
+
+pub linear struct Readings { list: Vec<Reading> }
+
+pub fn Turns.new() -> Turns { Turns { door: std.sync.Semaphore.new(1), seats: std.sync.Semaphore.new(SEATS) } }
+
+pub fn Readings.new() -> Readings { Readings { list: Vec.new_linear<Reading>() } }
+
+pub fn Readings.close(move r: Readings) {
+    let Readings { list } = move r
+    list.drain_with { move x =>
+        let Reading { store, .. } = move x
+        std.sync.Shared.release(move store)
+    }
+}
+
+/// Waits until no question is running, and keeps new ones out until `leave_alone`.
+pub fn Turns.alone(t: Turns) {
+    t.door.acquire(1)
+    t.seats.acquire(SEATS)
+}
+
+/// The same if nobody has to wait for it. Says whether it worked.
+pub fn Turns.try_alone(t: Turns) -> bool {
+    if !t.door.try_acquire(1) { return false }
+    if t.seats.try_acquire(SEATS) { return true }
+    t.door.release(1)
+    false
+}
+
+pub fn Turns.leave_alone(t: Turns) {
+    t.seats.release(SEATS)
+    t.door.release(1)
+}
+
+/// Takes a seat among the questions.
+pub fn Turns.sit(t: Turns) {
+    t.door.acquire(1)
+    t.seats.acquire(1)
+    t.door.release(1)
+}
+
+pub fn Turns.stand(t: Turns) { t.seats.release(1) }
+
+/// What one question reads. It stays the same whatever happens to the site.
+pub linear struct Look { pub store: std.sync.Shared<Store>, pub cols: Cols, pub goals: Vec<Goal> }
+
+pub fn Look.close(move l: Look) {
+    let Look { store, cols, .. } = move l
+    cols.close()
+    std.sync.Shared.release(move store)
+}
+
+/// The site was deleted.
+pub struct NoSite {}
+
+/// Opens a site for a question that has a seat.
+pub fn State.look(mut st: State, id: str, desk: std.sync.Shared<std.sync.Mutex<Desk>>, readings: std.sync.Shared<std.sync.Mutex<Readings>>, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, now: u64) -> Look needs { std.sys.Fs } fails { std.sys.IoError, NoSite } {
+    if st.lent_at.is_none() { st.lend_fresh(desk, inbox, now) }
+    let at = st.find(id) ?? fail NoSite {}
+    let goals = st.sites[at].info.goals.clone()
+    let dir = st.sites[at].log.dir.clone()
+    if st.sites[at].read_as is .Some(_) {
+        let store = std.sync.Shared.with_mutex(readings, { mut r =>
+            let k: u64 = 0
+            while r.list.view_linear()[k].site != id { k += 1 }
+            r.list.view_linear()[k].store.share()
+        })
+        let cols = Cols.open(dir, std.sync.Shared.with(store, { s => s.kept })) catch {
+            std.sys.IoError { path, kind } => {
+                std.sync.Shared.release(move store)
+                fail std.sys.IoError { path, kind }
+            }
+        }
+        return Look { store, cols, goals }
+    }
+    let cols = st.sites[at].read()?
+    st.sites[at].read_as = .Some((st.sites[at].store.len(), st.sites[at].store.first_ts))
+    let store = std.sync.Shared.new(std.mem.replace(mut st.sites[at].store, Store.new(0)))
+    let mine = store.share()
+    std.sync.Shared.with_mutex(readings, { mut r => r.list.push_linear(Reading { site: id.clone(), store }) })
+    Look { store: mine, cols, goals }
+}
+
+/// Adds what has arrived, then lends the sites out.
+pub fn State.lend_fresh(mut st: State, desk: std.sync.Shared<std.sync.Mutex<Desk>>, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, now: u64) {
+    st.absorb(inbox)
+    st.lend(desk)
+    st.lent_at = .Some(now)
+}
+
+/// Undoes any lending. Only for someone who is alone.
+pub fn State.come_home(mut st: State, desk: std.sync.Shared<std.sync.Mutex<Desk>>, readings: std.sync.Shared<std.sync.Mutex<Readings>>) {
+    if st.lent_at.is_none() { return }
+    let list = std.sync.Shared.with_mutex(readings, { mut r => std.mem.replace(mut r.list, Vec.new_linear<Reading>()) })
+    list.drain_with { move x =>
+        let Reading { site, store } = move x
+        match std.sync.Shared.try_unwrap(move store) {
+            .Ok(s) => {
+                if st.find(site) is .Some(at) {
+                    st.sites[at].store = s
+                    st.sites[at].read_as = .None
+                }
+            }
+            .Err(still) => {
+                std.sync.Shared.release(move still)
+                assert false
+            }
+        }
+    }
+    let _ = st.take_back(desk)
+    st.lent_at = .None
+}
+
+pub fn State.stale(st: State, now: u64) -> bool {
+    st.lent_at is .Some(at) && now > at && now - at > STALE_NS
+}
