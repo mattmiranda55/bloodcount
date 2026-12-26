@@ -58,6 +58,24 @@ pub fn Store.new(seed: u64) -> Store {
     }
 }
 
+/// Makes room for this many more of each, plus a little for new arrivals.
+pub fn Store.reserve(mut s: Store, events: u64, visits: u64, visitors: u64) {
+    let e = events + events / 16
+    let v = visits + visits / 16
+    let p = visitors + visitors / 16
+    s.ts.reserve(e)
+    s.visit.reserve(e)
+    s.page.reserve(e)
+    s.event.reserve(e)
+    s.visit_visitor.reserve(v)
+    s.visit_entry.reserve(v)
+    for d in 0..s.visit_facts.len() { s.visit_facts[d].reserve(v) }
+    s.visitor_hash.reserve(p)
+    s.last_seen.reserve(p)
+    s.last_visit.reserve(p)
+    s.visitor_ids.reserve(p)
+}
+
 @inline
 pub fn Store.len(s: Store) -> u64 { s.ts.len() }
 

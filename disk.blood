@@ -155,16 +155,38 @@ pub fn decode_pack(mut s: Store, b: [u8], path: str) fails { Damaged } {
 
 // ---- opening and saving ----
 
+/// Adds the row counts at the top of a pack. They are only a hint here; `decode_pack` checks the file.
+priv fn add_sizes(mut to: Mark, path: str) needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let head = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, 28, mut head)?
+    if head.len() < 28 { fail Damaged { path: path.clone(), why: "cut short" } }
+    // No count can be larger than the file, so a damaged one can't ask for endless memory.
+    to.events += std.num.min(size / 16, std.bytes.load_u64_le(head.view_of(), 4))
+    to.visits += std.num.min(size / 32, std.bytes.load_u64_le(head.view_of(), 12))
+    to.visitors += std.num.min(size / 8, std.bytes.load_u64_le(head.view_of(), 20))
+}
+
 /// Reads a site back from `dir`, creating it if it is new.
 pub fn open_log(dir: str, seed: u64, pack_at: u64) -> (Store, Log) needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
     std.sys.Fs.make_dir_all(dir)?
     let store = Store.new(seed)
     let seq: u64 = 0
+    // Growing a column copies it and leaves spare room, so make space for everything first.
+    let coming = Mark { events: 0, visits: 0, visitors: 0, dicts: [0; 8] }
     while std.sys.Fs.exists(seg_path(dir, seq))? {
-        let path = seg_path(dir, seq)
-        let bytes = std.sys.Fs.read(path)?
-        decode_pack(mut store, bytes.view_of(), path)?
+        add_sizes(mut coming, seg_path(dir, seq))?
         seq += 1
+    }
+    if seq > 0 { store.reserve(coming.events, coming.visits, coming.visitors) }
+    // One buffer for every file, because freed ones tend to stay with the program.
+    let bytes = std.bytes.Bytes.new()
+    for n in 0..seq {
+        bytes.clear()
+        std.sys.Fs.read_into(seg_path(dir, n), mut bytes)?
+        decode_pack(mut store, bytes.view_of(), seg_path(dir, n))?
     }
     let packed = mark_of(store)
     let good: u64 = 0
