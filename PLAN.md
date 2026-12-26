@@ -25,7 +25,7 @@ of concept, and Umami (JavaScript on Postgres) is the one to beat. It replaces a
 2. Queries: done, checked against a slow recount and, on a million events, against DuckDB.
 3. Server and tracking script: done.
 4. Dashboard: done.
-5. Benchmarks: done; results are in the README. A side-by-side with Umami is still open.
+5. Benchmarks: done; results are in the README, including a side-by-side with Umami.
 6. Queries on every core, exact memory on start-up, deleting old events, custom dates, live list: done.
 7. Receiving events never waits for queries, saving or deletion: done. Measure it with `tools/pauses.py`.
 

@@ -60,7 +60,30 @@ It received 185,000 events a second from 64 connections on the same machine, wit
 slower. On a real Vue site the script made no measurable difference to page load, even when the analytics server took
 400 ms to answer.
 
-It has not been compared side by side with Umami or other analytics tools.
+### Next to Umami
+
+The same made-up events in Bloodcount and in [Umami](https://github.com/umami-software/umami) 3.5.1 with PostgreSQL 18,
+on the same Mac. Page views, views per day and visitors per page matched exactly.
+
+| | Bloodcount | Umami | |
+|---|---|---|---|
+| 30-day dashboard, 1 million events | 10 ms | 803 ms | 78 times |
+| 7-day dashboard, 10 million events | 11 ms | 1,364 ms | 129 times |
+| 30-day dashboard, 10 million events | 22 ms | 6,563 ms | 295 times |
+| Events received a second, 64 connections | 184,000 | 2,400 | 76 times |
+| Disk for 10 million events | 0.28 GB | about 8.8 GB | 32 times |
+| Memory with 10 million events | 0.6 GB | 2.7 GB | 5 times |
+
+What to keep in mind:
+
+- Umami does far more: funnels, journeys, retention, revenue, session replay, teams and so on. It also stores more about
+  each event, and its indexes, most of its disk use, serve those features too.
+- PostgreSQL was given 4 GB of cache and more parallel workers than usual, which also raises its memory use. Umami ran as
+  one process, and can run as several.
+- Umami can use ClickHouse for large sites, which should be much faster than PostgreSQL. That wasn't tested.
+- Umami saves each event before it replies. Bloodcount replies first and saves about 0.2 seconds later.
+
+`tools/umami` has everything needed to repeat this.
 
 ## Work on it
 
