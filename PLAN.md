@@ -37,13 +37,14 @@ of concept, and Umami (JavaScript on Postgres) is the one to beat. It replaces a
 10. Events on disk instead of in memory: done. Memory with 50 million events went from 2.0 GB to 0.13 GB.
 11. Less memory for large queries: done. They work in rounds and the server hands memory back when it is quiet. With 50
     million events, what a 90-day question leaves behind went from about 0.5 GB to 0.23 GB, for about 10% more time.
+12. A limit on share links: done. It counts time used, not requests, so it suits small and large sites alike.
 
 ## Known gaps
 
-- Nothing limits how often someone with a share link can ask for numbers.
+- Share links have one limit between them, so someone who overuses one slows the shared pages of every site.
 - Goals follow a visitor across visits, but not past the change of visitor numbers every 30 days.
-- macOS keeps some of the memory a large query freed even after the server hands it back. Handing it back hasn't been
-  tried on Linux.
+- macOS keeps some of the memory a large query freed even after the server hands it back. On Linux with 10
+  million events, 111 MB after 90-day questions became 83 MB once quiet.
 - Every distinct page, source and so on stays in memory for good.
 - Data from before events moved to column files can't be read, and is refused.
 - Queries wait for each other and for the daily deletion of old events, which takes about 1 s with 50 million events.

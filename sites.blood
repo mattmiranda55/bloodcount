@@ -62,8 +62,39 @@ pub struct State {
     pub seed: u64,
     /// Something needed a lot of memory for a moment: starting, a question, or deleting old events.
     pub used_memory: bool,
+    pub links: Allowance = Allowance {},
     /// Problems from the last upkeep.
     reported: Vec<str>,
+}
+
+/// How much of the server's time people with share links have used lately, in nanoseconds. It is counted in time and not
+/// in requests because one question about a large site can cost as much as a thousand about a small one. All links share
+/// it: the server can't tell visitors apart for certain, and it is the owner's own questions that need protecting.
+pub struct Allowance {
+    used: u64 = 0,
+    /// When `used` was last right.
+    at: u64 = 0,
+}
+
+/// Links may use this much at once, and after that one part in `LINKS_SHARE` of the time.
+const LINKS_BURST: u64 = 3_000_000_000
+const LINKS_SHARE: u64 = 4
+
+priv fn Allowance.used_at(a: Allowance, now: u64) -> u64 {
+    let back = if now > a.at { (now - a.at) / LINKS_SHARE } else { 0 }
+    if a.used > back { a.used - back } else { 0 }
+}
+
+/// Seconds to wait before the next question, or 0 when it can be answered now.
+pub fn Allowance.wait(a: Allowance, now: u64) -> u64 {
+    let used = a.used_at(now)
+    if used < LINKS_BURST { 0 } else { (used - LINKS_BURST) * LINKS_SHARE / 1_000_000_000 + 1 }
+}
+
+/// Counts a question once it is answered, so even one that takes longer than the whole allowance is possible.
+pub fn Allowance.spend(mut a: Allowance, began: u64, ended: u64) {
+    a.used = a.used_at(ended) + (if ended > began { ended - began } else { 0 })
+    a.at = ended
 }
 
 pub const DAY_SECONDS: u32 = 86_400

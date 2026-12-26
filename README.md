@@ -42,8 +42,9 @@ proxy also has to pass on each visitor's address, in `X-Forwarded-For` or `CF-Co
 use the same browser are counted as one person.
 
 **Share links:** under Set up, a site can get a link that shows its numbers without the password. People with the link
-can't change anything or see other sites, and turning it off stops it at once. They can ask for any range of dates, so
-on a busy server only share a link with people you trust not to keep it working hard.
+can't change anything or see other sites, and turning it off stops it at once. All share links together get at most a
+quarter of the server's time, after a burst of 3 seconds, so nobody with a link can keep you from your own dashboard. If
+one is used that hard, everyone looking at a shared page has to wait for their next update.
 
 ## How it works
 
@@ -86,7 +87,10 @@ Each goal has to read the whole range. With 50 million events that adds about 10
 events, and 60 ms for one whose steps match most page views.
 
 It received about 175,000 events a second from 64 connections on the same machine, with none lost; a real network will be
-slower. On a real Vue site the script made no measurable difference to page load, even when the analytics server took
+slower. On Linux with 4 cores and 10 million events, 32 connections asking a share link for 90 days over and over left the
+owner's own 90-day dashboard at about 0.5 s, and 1 s at worst, close to its usual time. Without the limit it took 14 s.
+
+On a real Vue site the script made no measurable difference to page load, even when the analytics server took
 400 ms to answer.
 
 ### Next to Umami

@@ -212,6 +212,76 @@ test "a share link shows one site to anyone, and nothing else" {
     }
 }
 
+test "share links can't take more than their part of the server's time" {
+    provide { Fake } {
+        let front = open_front("/data", .None)?
+        let state = open_state("/data")?
+        let id = state.create("Shared", "")?.id
+        state.create("Shared too", "")?
+        for at in 0..2 { state.set_shared(at, true)? }
+        let (one, two) = (state.sites[0].info.share.clone(), state.sites[1].info.share.clone())
+        let inbox = std.sync.Shared.new_mutex(state.inbox())
+        defer std.sync.Shared.release_mutex(move inbox)
+        let shared = std.sync.Shared.new_mutex(move state)
+        defer std.sync.Shared.release_mutex(move shared)
+        provide { App.Live(front, inbox.share(), shared.share()) } {
+            let ask = r#"{"points":[0],"to":4000000000,"before":0}"#
+            // Questions that take no time are never refused, however many there are.
+            for _ in 0..500 { assert http.call(.Post, "/api/share/$one/stats", LOCAL, ask).status == 200 }
+
+            // Now each look at the clock takes a second, so every question is slow.
+            std.sys.Clock.Test.set_step(std.time.Duration { ns: 1_000_000_000 })
+            let answered: u64 = 0
+            while http.call(.Post, "/api/share/$one/stats", LOCAL, ask).status == 200 { answered += 1 }
+            assert answered >= 1 && answered <= 3
+            std.sys.Clock.Test.set_step(std.time.Duration { ns: 0 })
+
+            // Every link waits, for the list of who is here too, and says for how long. The owner doesn't.
+            for path in ["/api/share/$one/live", "/api/share/$two/live"] {
+                let no = http.call(.Get, path, LOCAL)
+                assert no.status == 429
+                assert no.header("retry-after").is_some()
+            }
+            assert http.call(.Post, "/api/stats/$id", LOCAL, ask).status == 200
+            assert http.call(.Get, "/api/live/$id", LOCAL).status == 200
+            assert http.call(.Get, "/api/share/$one", LOCAL).status == 200
+            // A wrong link is still just wrong.
+            assert http.call(.Get, "/api/share/00000000000000000000000000000000/live", LOCAL).status == 404
+
+            // Waiting as long as it says is enough, and refusals didn't make it longer.
+            let no = http.call(.Post, "/api/share/$two/stats", LOCAL, ask)
+            let wait = std.num.parse_u64(no.header("retry-after") ?? "")?
+            std.sys.Clock.Test.advance(std.time.Duration { ns: (wait * 1_000_000_000).to_i64() })
+            assert http.call(.Post, "/api/share/$two/stats", LOCAL, ask).status == 200
+        }
+    }
+}
+
+test "the allowance for share links comes back at the promised rate" {
+    let s: u64 = 1_000_000_000
+    let a = Allowance {}
+    assert a.wait(0) == 0
+    // One question longer than the whole allowance is answered, then paid for.
+    a.spend(100 * s, 110 * s)
+    assert a.wait(110 * s) == 29
+    assert a.wait(110 * s + 28 * s) > 0
+    assert a.wait(110 * s + 29 * s) == 0
+    // Asking again whenever allowed never gets more than the burst, a quarter of the time and one last question.
+    let b = Allowance {}
+    let (now, used) = (0 * s, 0 * s)
+    while now < 1000 * s {
+        if b.wait(now) == 0 {
+            b.spend(now, now + s / 2)
+            now += s / 2
+            used += s / 2
+        } else { now += s / 100 }
+    }
+    assert used >= 250 * s && used <= 254 * s
+    // A clock that goes backwards gives nothing away and doesn't stop the server.
+    b.spend(5 * s, 4 * s)
+    assert b.wait(0) < 1000
+}
+
 test "without a password only this computer's own address is answered" {
     provide { Fake } {
         let front = open_front("/data", .None)?

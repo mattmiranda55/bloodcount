@@ -275,11 +275,21 @@ priv fn respond(mut st: State, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, re
         }
         R_SHARED_STATS => {
             let .Some(at) = st.find_shared(id) else { return problem(404, NOT_SHARED) }
-            stats(mut st, at, req.body_bytes(), now)
+            let began = std.sys.Clock.now()
+            let wait = st.links.wait(began)
+            if wait > 0 { return links_busy(wait) }
+            let told = stats(mut st, at, req.body_bytes(), now)
+            st.links.spend(began, std.sys.Clock.now())
+            told
         }
         R_SHARED_LIVE => {
             let .Some(at) = st.find_shared(id) else { return problem(404, NOT_SHARED) }
-            live_now(mut st, at, now)
+            let began = std.sys.Clock.now()
+            let wait = st.links.wait(began)
+            if wait > 0 { return links_busy(wait) }
+            let told = live_now(mut st, at, now)
+            st.links.spend(began, std.sys.Clock.now())
+            told
         }
         R_LIVE => {
             let .Some(at) = st.find(id) else { return problem(404, "no such site") }
@@ -333,6 +343,10 @@ priv fn respond(mut st: State, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, re
         }
         _ => problem(404, "not found")
     }
+}
+
+priv fn links_busy(wait: u64) -> http.Response {
+    problem(429, "shared pages are busy, trying again soon").with_header("Retry-After", "$wait")
 }
 
 priv fn failed(why: str) -> http.Response needs { std.sys.Stdio } {
