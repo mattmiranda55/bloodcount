@@ -29,7 +29,10 @@ priv fn Site.due(site: Site, now: u32) -> bool { site.tried_trim == 0 || now - s
 
 pub fn Site.record(mut site: Site, h: Hit) { record(mut site.store, mut site.log, h) }
 
-pub fn Site.save(mut site: Site) needs { std.sys.Fs } fails { std.sys.IoError } { save(site.store, mut site.log)? }
+pub fn Site.save(mut site: Site) needs { std.sys.Fs } fails { std.sys.IoError } { save(mut site.store, mut site.log)? }
+
+/// Opens every row for a query. Events that aren't in the column files yet are added to them first.
+pub fn Site.read(mut site: Site) -> Cols needs { std.sys.Fs } fails { std.sys.IoError } { site.store.read(site.log.dir)? }
 
 /// What every request needs and nothing ever changes, so it can be read without waiting for anyone.
 pub struct Front {
@@ -236,7 +239,7 @@ pub fn State.trim_all(mut st: State, now: u32) -> Vec<str> needs { std.sys.Fs } 
         let days = st.sites[i].info.keep_days
         let age = days.to_u32() * DAY_SECONDS
         if days == 0 || now < age || st.sites[i].store.len() == 0 { continue }
-        if st.sites[i].store.ts[0] >= now - age || !st.sites[i].due(now) { continue }
+        if st.sites[i].store.first_ts >= now - age || !st.sites[i].due(now) { continue }
         st.sites[i].tried_trim = now
         st.trim(i, now - age) catch {
             std.sys.IoError { path, .. } => problems.push("could not delete old events: $path")
@@ -254,8 +257,18 @@ priv fn State.trim(mut st: State, at: u64, cutoff: u32) needs { std.sys.Fs } fai
     next.version += 1
     let dir = site_dir(st.dir, next)
     if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? }
-    let store = st.sites[at].store.since(cutoff)
-    let log = write_new(store, dir, PACK_AT)?
+    let cols = st.sites[at].read()?
+    let (store, log) = try { copy_since(st.sites[at].store, cols, cutoff, dir, PACK_AT)? } catch {
+        std.sys.IoError { path, kind } => {
+            cols.close()
+            fail std.sys.IoError { path, kind }
+        }
+        Damaged { path, why } => {
+            cols.close()
+            fail Damaged { path, why }
+        }
+    }
+    cols.close()
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(st.dir))?
     st.sites[at].info = next.clone()
     let failure = try {

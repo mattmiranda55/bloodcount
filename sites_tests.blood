@@ -1,18 +1,22 @@
 namespace bloodcount
 
 test "a trimmed store is the same as one that never saw the older events" (seed: u64) {
+    provide { std.sys.MemFs } {
     let s = traffic(seed + 1, 200)
     for from in [0u64, 1, 50, 137, 199, 200] {
         let cutoff = if from == 200 { std.u32.MAX } else { s.ts[from] }
         let fresh = Store.new(9)
-        for i in s.row_at(cutoff)..s.len() {
+        for i in 0..s.len() {
+            if s.ts[i] < cutoff { continue }
             let visit = s.visit[i].to_u64()
             let texts: Vec<str> = []
             for d in 0..DIMS { texts.push(text_at(s, d, i)) }
             fresh.add(Hit { ts: s.ts[i], visitor: s.visitor_hash[s.visit_visitor[visit].to_u64()], texts })
         }
-        let kept = s.since(cutoff)
-        assert dump(kept) == dump(fresh)
+        let cols = Cols.of(s)
+        defer cols.close()
+        let (kept, _) = copy_since(s, cols, cutoff, "/c$from", 7)?
+        assert dump_kept(mut kept, "/c$from")? == dump_new(fresh)
         // Later events must carry on the same visits.
         for i in 0..5 {
             let h = sample(i)
@@ -21,8 +25,15 @@ test "a trimmed store is the same as one that never saw the older events" (seed:
             kept.add(h)
             fresh.add(h)
         }
-        assert dump(kept) == dump(fresh)
+        assert dump_kept(mut kept, "/c$from")? == dump_new(fresh)
+        }
     }
+}
+
+/// Everything the first site holds.
+fn held(mut st: State) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cols = st.sites[0].read()?
+    dump(st.sites[0].store, move cols)
 }
 
 const START: u32 = 1_700_000_000
@@ -69,7 +80,7 @@ layer TrimCuts: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Random } {
         let n = st.sites[0].store.len()
         // All ten, the four that are recent enough, or those plus the new one.
         if n != 10 && n != 4 && n != 5 { return false }
-        if st.sites[0].store.ts[0] != START + (if n == 10 { 0 } else { 6 * DAY_SECONDS }) { return false }
+        if st.sites[0].store.first_ts != START + (if n == 10 { 0 } else { 6 * DAY_SECONDS }) { return false }
         // Trying again must finish the job, and it must stay finished.
         if !st.trim_all(START + 10 * DAY_SECONDS).is_empty() { return false }
         let again = try { open_state("/data")? } catch { Damaged { .. } => return false, std.sys.IoError { path, .. } => fail calm(path) }
@@ -103,7 +114,7 @@ test "a failed switch never strands new events in a folder nobody opens" {
             assert n == 11 || n == 5
             std.sim.Disk.crash(seed)
             let again = open_state("/data")?
-            assert dump(again.sites[0].store) == dump(st.sites[0].store)
+            assert held(mut again)? == held(mut st)?
         }
     } }
 }
@@ -132,9 +143,9 @@ test "a half-removed old folder is ignored and cleaned up" {
         assert !std.sys.Fs.exists(old)?
         assert !std.sys.Fs.exists("$old.gone")?
         std.sys.Fs.make_dir_all("$old.gone")?
-        std.sys.write_text("$old.gone/seg-1.bhs", "half of a pack")?
+        std.sys.write_text("$old.gone/page.col", "half of a file")?
         let again = open_state("/data")?
-        assert dump(again.sites[0].store) == dump(st.sites[0].store)
+        assert held(mut again)? == held(mut st)?
         assert !std.sys.Fs.exists("$old.gone")?
     }
 }

@@ -1,0 +1,169 @@
+/// The column files: one per column, each just numbers back to back, which only ever grow.
+///
+/// Queries map them into memory while they run. The system then loads the parts they read and drops them again when it
+/// needs the space, so a site can be larger than the computer's memory.
+namespace bloodcount
+
+/// Which column is which. Those before `PER_VISIT` have a number for each event, the rest one for each visit, except
+/// that `C_PERSON` has the eight-byte hash of each visitor.
+pub const C_TS: u64 = 0
+pub const C_VISIT: u64 = 1
+pub const C_PAGE: u64 = 2
+pub const C_EVENT: u64 = 3
+pub const PER_VISIT: u64 = 4
+pub const C_WHO: u64 = 4
+pub const C_ENTRY: u64 = 5
+pub const C_EXIT: u64 = 6
+/// Then one for each of `SOURCE` to `DEVICE`.
+pub const C_FACTS: u64 = 7
+pub const C_PERSON: u64 = 13
+pub const COLUMNS: u64 = 14
+
+const FILES: [str; 14] = ["time", "visit", "page", "event", "visitor", "entry", "exit", "source", "campaign", "country", "browser", "system", "device", "person"]
+
+pub fn column_path(dir: str, c: u64) -> str { std.path.join(dir, "${FILES[c]}.col") }
+
+/// Number `i` of a column.
+@inline
+pub fn cell(column: [u8], i: u64) -> u32 { std.bytes.load_u32_le(column, i * 4) }
+
+/// Every row of a store, for as long as a query needs them.
+pub linear struct Cols { maps: Vec<std.ReadMap>, pub all: Mark }
+
+pub fn close_map(move map: std.ReadMap) { map.close() catch { std.os.Errno { .. } => () } }
+
+/// How many bytes of column `c` hold `all`.
+priv fn size_of(all: Mark, c: u64) -> u64 {
+    if c == C_PERSON { all.visitors * 8 } else if c < PER_VISIT { all.events * 4 } else { all.visits * 4 }
+}
+
+/// Maps the first `all` rows of the files in `dir`.
+pub fn Cols.open(dir: str, all: Mark) -> Cols needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cols = Cols { maps: Vec.new_linear<std.ReadMap>(), all }
+    for c in 0..COLUMNS {
+        let path = column_path(dir, c)
+        let map = if size_of(all, c) == 0 { std.ReadMap.empty() } else {
+            std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
+                std.sys.IoError { path, kind } => {
+                    cols.close()
+                    fail std.sys.IoError { path, kind }
+                }
+            }
+        }
+        let short = map.len() < size_of(all, c)
+        cols.maps.push_linear(move map)
+        if short {
+            cols.close()
+            fail std.sys.IoError { path, kind: .Invalid }
+        }
+    }
+    cols
+}
+
+/// The same for a store that has no files.
+pub fn Cols.of(s: Store) -> Cols {
+    let cols = Cols { maps: Vec.new_linear<std.ReadMap>(), all: s.total() }
+    for c in 0..COLUMNS {
+        let out = std.bytes.Bytes.new()
+        s.push_column(c, mut out)
+        cols.maps.push_linear(std.ReadMap.from_bytes(move out))
+    }
+    cols
+}
+
+pub fn Cols.close(move c: Cols) {
+    let Cols { maps, .. } = move c
+    maps.drain_with { move m => close_map(move m) }
+}
+
+@inline
+pub fn Cols.col(c: Cols, k: u64) -> [u8] from { c } { c.maps.view_linear()[k].view_of()[0..size_of(c.all, k)] }
+
+/// The column holding a dimension that is fixed per visit.
+@inline
+pub fn Cols.codes_of(c: Cols, dim: u64) -> [u8] from { c } {
+    c.col(if dim == ENTRY { C_ENTRY } else if dim == EXIT { C_EXIT } else { C_FACTS + dim - SOURCE })
+}
+
+/// The first row at or after `ts`.
+pub fn Cols.row_at(c: Cols, ts: u32) -> u64 {
+    let times = c.col(C_TS)
+    loop (lo: u64 = 0, hi: u64 = c.all.events) {
+        if lo >= hi { break lo }
+        let mid = lo + (hi - lo) / 2
+        if cell(times, mid) < ts { continue(mid + 1, hi) } else { continue(lo, mid) }
+    }
+}
+
+/// Adds the part of column `c` that is still in memory to `out`.
+priv fn Store.push_column(s: Store, c: u64, mut out: std.bytes.Bytes) {
+    if c == C_PERSON {
+        for h in s.visitor_hash { out.push_u64_le(h) }
+        return
+    }
+    let rows = if c == C_TS { s.ts.view_of() } else if c == C_VISIT { s.visit.view_of() } else if c == C_PAGE { s.page.view_of() }
+        else if c == C_EVENT { s.event.view_of() } else if c == C_WHO { s.visit_visitor.view_of() } else if c == C_ENTRY { s.visit_entry.view_of() }
+        else if c == C_EXIT { s.visit_exit.view_of() } else { s.visit_facts[c - C_FACTS].view_of() }
+    for x in rows { out.push_u32_le(x) }
+}
+
+/// Moves every row to the files in `dir`, where queries can read them. This doesn't make them safe from a power cut;
+/// that is up to `disk.blood`. If it fails, everything is still in memory.
+pub fn Store.spill(mut s: Store, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.ts.is_empty() && s.kept.events > 0 { return }
+    let out = std.bytes.Bytes.new()
+    for c in 0..COLUMNS {
+        out.clear()
+        s.push_column(c, mut out)
+        let fd: std.os.Fd = std.sys.Fs.open(column_path(dir, c), .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        // Visits that hadn't ended last time are written again with the page they are on now.
+        let start = if c == C_EXIT { s.settled * 4 } else { size_of(s.kept, c) }
+        if out.len() > 0 { let _ = std.sys.Fs.write_at(fd, start, out.view_of())? }
+    }
+    s.kept = s.total()
+    // New lists rather than cleared ones, so a burst of events doesn't hold on to its memory.
+    s.ts = []
+    s.visit = []
+    s.page = []
+    s.event = []
+    s.visit_visitor = []
+    s.visit_entry = []
+    for d in 0..s.visit_facts.len() { s.visit_facts[d] = [] }
+    s.visitor_hash = []
+    let n = s.ended()
+    if n > 0 {
+        s.visit_exit = s.visit_exit.slice(n, s.visit_exit.len())
+        s.open_visitor = s.open_visitor.slice(n, s.open_visitor.len())
+        s.settled += n
+    }
+}
+
+/// Moves every row to the files in `dir` and opens them.
+pub fn Store.read(mut s: Store, dir: str) -> Cols needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.spill(dir)?
+    Cols.open(dir, s.kept)?
+}
+
+/// Rebuilds what a store keeps in memory about recent visitors. `base` is the first one who can still come back.
+pub fn Store.remember(mut s: Store, c: Cols, base: u64) {
+    let (ts, visit, page, who, person) = (c.col(C_TS), c.col(C_VISIT), c.col(C_PAGE), c.col(C_WHO), c.col(C_PERSON))
+    s.people = People.new(base)
+    if c.all.events == 0 { return }
+    s.first_ts = cell(ts, 0)
+    s.last_ts = cell(ts, c.all.events - 1)
+    for v in base..c.all.visitors { let _ = s.people.join(std.bytes.load_u64_le(person, v * 8)) }
+    for v in s.settled..c.all.visits {
+        s.visit_exit.push(0)
+        s.open_visitor.push(cell(who, v))
+    }
+    // Everyone who can still come back was first seen after hashes last changed, and so was every unfinished visit.
+    let changed = s.last_ts.to_u64() / ROTATE_SECONDS * ROTATE_SECONDS
+    for i in c.row_at(changed.to_u32())..c.all.events {
+        let v = cell(visit, i).to_u64()
+        let k = cell(who, v).to_u64() - base
+        s.people.seen[k] = cell(ts, i)
+        s.people.visit[k] = v.to_u32()
+        if v >= s.settled { s.visit_exit[v - s.settled] = cell(page, i) }
+    }
+}

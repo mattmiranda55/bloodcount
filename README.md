@@ -51,26 +51,31 @@ on a busy server only share a link with people you trust not to keep it working 
   itself is never stored.
 - **Storage:** each fact is its own column. Facts that stay the same for a whole visit, such as country and browser, are
   stored once per visit, so an event takes 16 bytes.
+- **Memory:** events stay on disk, and queries read just the columns and dates they need. What stays in memory is every
+  distinct page, source and so on, and the visitors since hashes last changed, at most 30 days ago.
 - **Safety:** new events are written to a checksummed log and synced about five times a second, then packed into
   permanent column files. The tests cut the power before and after every disk write and check that no saved event is
   lost or counted twice.
 - **Old events:** each site can keep everything or only the last 30 days to 2 years. Deleting old events also happens
   in a way that a power cut can't leave half done.
 - **No waiting:** events are received on their own thread. With 50 million events stored and the dashboard asked for
-  over and over, 99% of new events were still accepted within about 10 ms.
-- **Limits:** all events are held in memory, about 40 bytes each.
+  over and over, 99% of new events were still accepted within about 7 ms.
 
 ## Speed
 
 Measured on an Apple M5 with 10 cores, using made-up traffic. Times are for everything on the dashboard at once,
-including three goals, journeys and the comparison with the period before, and are the middle of several runs. Memory
-is after a start; answering questions about long ranges adds up to half as much again.
+including three goals, journeys and the comparison with the period before, and are the middle of several runs.
 
-| Events stored | 7 days | 30 days | 90 days | Memory | Start-up |
-|---|---|---|---|---|---|
-| 1 million | 5 ms | 14 ms | 17 ms | 0.1 GB | under 0.1 s |
-| 10 million | 19 ms | 37 ms | 84 ms | 0.5 GB | 0.2 s |
-| 50 million | 52 ms | 169 ms | 415 ms | 2.0 GB | 0.9 s |
+| Events stored | 7 days | 30 days | 90 days | Memory at start | After 90-day questions | Start-up | Disk |
+|---|---|---|---|---|---|---|---|
+| 1 million | 5 ms | 15 ms | 19 ms | 6 MB | 49 MB | under 0.1 s | 41 MB |
+| 10 million | 17 ms | 34 ms | 89 ms | 33 MB | 302 MB | 0.1 s | 294 MB |
+| 50 million | 42 ms | 152 ms | 393 ms | 130 MB | 544 MB | 0.4 s | 1.4 GB |
+
+These are with the files already in the system's cache, which isn't counted as memory here because the system takes it
+back when other programs need it. With nothing cached, the first question about 50 million events took 0.1 s for 7 days,
+0.4 s for 30 and 1.0 s for 90, and starting took 1.6 s. A site with 200 million events, 5.8 GB on disk, also worked: it
+started with 0.5 GB of memory and answered in 0.2, 0.8 and 1.9 s.
 
 Each goal has to read the whole range. With 50 million events that adds about 10 ms for a goal with a few exact pages or
 events, and 60 ms for one whose steps match most page views.
@@ -106,10 +111,12 @@ visitors or journeys. Those are separate reports, with these times for 30 days o
 
 What to keep in mind:
 
+- These were timed when Bloodcount still held every event in memory. Reading them from disk made little difference to
+  its times or intake.
 - Umami does more: revenue, session replay, heatmaps, teams and so on. It also stores more about each event, and its
   indexes, most of its disk use, serve those features too.
 - Memory isn't in the table because PostgreSQL uses what it is given. Here that was between 2.5 and 6.2 GB while busy,
-  against 0.5 to 0.8 GB for Bloodcount, which has to hold every event in memory.
+  against 0.3 GB for Bloodcount after a 90-day question.
 - PostgreSQL was given 4 GB of cache and more parallel workers than usual. Umami ran as one process, and can run as several.
 - Umami can use ClickHouse for large sites, which should be much faster than PostgreSQL. That wasn't tested.
 - Umami saves each event before it replies. Bloodcount replies first and saves about 0.2 seconds later.

@@ -9,7 +9,11 @@ of concept, and Umami (JavaScript on Postgres) is the one to beat. It replaces a
 - **Facts per visit are stored per visit.** An event is only time, visit, page and event name: 16 bytes.
 - **Visits and visitors are numbered from 0.** Counting distinct ones is an array lookup instead of a hash table.
 - **Rows are in time order.** A range of time is a range of rows, found by binary search.
-- **Log, then pack.** Events go to a log synced every 200 ms. Every 200,000 events are packed into a permanent file.
+- **Log, then pack.** Events go to a log synced every 200 ms. Every 200,000 events, their rows become permanent.
+- **One file per column, only ever added to.** A record with checksums says how much of each file counts, so a crash
+  never needs a repair. Queries map the files while they run and let the system decide what stays in memory.
+- **Nothing crosses a change of visitor numbers.** Visits and visitors belong to one 30-day period, so only the current
+  period's visitors are kept in memory, and long ranges are worked out one period at a time.
 - **Filters choose visits.** Filtering by a page shows everything about the visits that viewed it.
 - **No cookies.** Visitor hashes rotate every 30 days, so longer ranges count returning visitors more than once.
 
@@ -30,13 +34,15 @@ of concept, and Umami (JavaScript on Postgres) is the one to beat. It replaces a
 7. Receiving events never waits for queries, saving or deletion: done. Measure it with `tools/pauses.py`.
 8. Goals with steps, returning visitors, busiest hours and exit pages: done, checked against slow recounts.
 9. Journeys and read-only share links: done. `tools/umami/compare.py` now times Umami's own reports as well.
+10. Events on disk instead of in memory: done. Memory with 50 million events went from 2.0 GB to 0.13 GB.
 
 ## Known gaps
 
 - Nothing limits how often someone with a share link can ask for numbers.
 - Goals follow a visitor across visits, but not past the change of visitor numbers every 30 days.
-- All events are held in memory.
+- The working memory of a large query is kept for the next one, not handed back.
+- Every distinct page, source and so on stays in memory for good.
+- Data from before events moved to column files can't be read, and is refused.
 - Queries wait for each other and for the daily deletion of old events, which takes about 1 s with 50 million events.
 - A power cut during a long query can lose the events received since it began, not just the last 200 ms.
-- After old events are deleted, their memory is reused but not handed back until a restart.
 - The web server package doesn't give handlers the visitor's address, so a proxy has to supply it.

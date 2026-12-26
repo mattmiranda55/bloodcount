@@ -19,7 +19,6 @@ const R_SHARED_STATS: u32 = 14
 const R_SHARED_LIVE: u32 = 15
 
 /// Visitor hashes change this often, so nobody can be followed for longer.
-const ROTATE_SECONDS: u64 = 30 * 86_400
 const LIVE_SECONDS: u32 = 300
 const NOT_SHARED: str = "this link no longer works"
 
@@ -113,7 +112,7 @@ priv fn dim_named(name: str) -> Option<u64> {
     .None
 }
 
-priv fn stats(st: State, at: u64, body: [u8], now: u32) -> http.Response needs { std.sys.Clock, std.tasks.Tasks } {
+priv fn stats(mut st: State, at: u64, body: [u8], now: u32) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let q = std.json.decode_bytes<Question>(body) catch { std.json.Bad { .. } => return problem(400, "not a valid question") }
     if q.points.is_empty() || q.points.len() > 1000 || q.limit > 200 || q.filters.len() > 16 {
         return problem(400, "too many or too few points, rows or filters")
@@ -136,12 +135,14 @@ priv fn stats(st: State, at: u64, body: [u8], now: u32) -> http.Response needs {
         }
     }
     let began = std.sys.Clock.now()
+    let cols = st.sites[at].read() catch { std.sys.IoError { path, .. } => return failed("could not read $path") }
     let store = st.sites[at].store
-    let before = headline(store, q.before, q.points[0], filters.view_of())
-    let more = insights(store, q.points[0], q.to, q.clock.view_of(), st.sites[at].info.goals.view_of(), filters.view_of())
-    let paths = if q.journey == 0 { Journeys {} } else { journeys(store, q.points[0], q.to, filters.view_of(), q.journey, q.limit) }
-    let answered = answer(store, Ask { points: q.points.clone(), to: q.to, filters, limit: q.limit })
-    let here = live(store, live_since(now)).visitors
+    let before = headline(store, cols, q.before, q.points[0], filters.view_of())
+    let more = insights(store, cols, q.points[0], q.to, q.clock.view_of(), st.sites[at].info.goals.view_of(), filters.view_of())
+    let paths = if q.journey == 0 { Journeys {} } else { journeys(store, cols, q.points[0], q.to, filters.view_of(), q.journey, q.limit) }
+    let answered = answer(store, cols, Ask { points: q.points.clone(), to: q.to, filters, limit: q.limit })
+    let here = live(store, cols, live_since(now)).visitors
+    cols.close()
     let micros = (std.sys.Clock.now() - began) / 1000
     http.Response.json(200, Reply { now: answered, before, insights: more, journeys: paths, goals: st.sites[at].info.goals.clone(), live: here, events: store.len(), micros })
 }
@@ -160,6 +161,13 @@ priv fn bad_goals(goals: Vec<Goal>) -> Option<str> {
         }
     }
     .None
+}
+
+priv fn live_now(mut st: State, at: u64, now: u32) -> http.Response needs { std.sys.Fs, std.sys.Stdio } {
+    let cols = st.sites[at].read() catch { std.sys.IoError { path, .. } => return failed("could not read $path") }
+    let who = live(st.sites[at].store, cols, live_since(now))
+    cols.close()
+    http.Response.json(200, who)
 }
 
 /// Stops at 0, for a computer that starts up without knowing the date.
@@ -258,7 +266,7 @@ priv fn respond(mut st: State, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, re
     match req.route_id {
         R_STATS => {
             let .Some(at) = st.find(id) else { return problem(404, "no such site") }
-            stats(st, at, req.body_bytes(), now)
+            stats(mut st, at, req.body_bytes(), now)
         }
         R_SHARED => {
             let .Some(at) = st.find_shared(id) else { return problem(404, NOT_SHARED) }
@@ -266,22 +274,22 @@ priv fn respond(mut st: State, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, re
         }
         R_SHARED_STATS => {
             let .Some(at) = st.find_shared(id) else { return problem(404, NOT_SHARED) }
-            stats(st, at, req.body_bytes(), now)
+            stats(mut st, at, req.body_bytes(), now)
         }
         R_SHARED_LIVE => {
             let .Some(at) = st.find_shared(id) else { return problem(404, NOT_SHARED) }
-            http.Response.json(200, live(st.sites[at].store, live_since(now)))
+            live_now(mut st, at, now)
         }
         R_LIVE => {
             let .Some(at) = st.find(id) else { return problem(404, "no such site") }
-            http.Response.json(200, live(st.sites[at].store, live_since(now)))
+            live_now(mut st, at, now)
         }
         R_SITES => {
             let rows: Vec<SiteRow> = []
             for s in st.sites {
                 rows.push(SiteRow {
                     id: s.info.id.clone(), name: s.info.name.clone(), domain: s.info.domain.clone(), events: s.store.len(),
-                    keep_days: s.info.keep_days, oldest: if s.store.len() == 0 { 0 } else { s.store.ts[0] },
+                    keep_days: s.info.keep_days, oldest: if s.store.len() == 0 { 0 } else { s.store.first_ts },
                     share: s.info.share.clone(),
                 })
             }

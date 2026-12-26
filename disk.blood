@@ -1,42 +1,38 @@
 /// Keeps a site's events safe on disk.
 ///
-/// New events go to `wal-N.log`. Once enough collect, everything new since the last pack is written to the
-/// permanent column file `seg-N.bhs` and the log moves on to `N + 1`. A log is only read if its pack is missing,
-/// so a crash at any point leaves each event counted once.
+/// New events go to `wal-N.log`. Once enough collect, their rows are made permanent in the column files, which only ever
+/// grow, and one more record in `packs` says how much of each file counts. The log then moves on to `N + 1`.
+///
+/// Anything in a column file past the last record is ignored and written again, so a crash at any point leaves each
+/// event counted once. A log is only read if its record is missing.
 namespace bloodcount
 
-pub const MAGIC: u32 = 0x31534842
+const LOG_KEY: u64 = 0x31534842
+const PACK_KEY: u64 = 0x32534842
 /// Events a log holds before it is packed.
 pub const PACK_AT: u64 = 200_000
 
 @derive(Show)
 pub struct Damaged { pub path: str, pub why: str }
 
-/// How much of each column is already in permanent files.
-@derive(Copy)
-struct Mark { events: u64, visits: u64, visitors: u64, dicts: [u64; 8] }
-
 pub struct Log {
     pub dir: str,
-    /// Number of the current log, and of the next pack.
+    /// Number of the current log, and how many packs there are.
     seq: u64,
     /// Bytes of the current log known to be good.
     good: u64,
     logged: u64,
     pending: std.bytes.Bytes,
     pub waiting: u64,
-    packed: Mark,
+    packed: Pack,
+    /// How many texts of each `Dict` are already in the `names` file.
+    named: [u64; 8],
     pack_at: u64,
 }
 
-pub fn mark_of(s: Store) -> Mark {
-    let dicts: [u64; 8] = [0; 8]
-    for d in 0..DIMS { dicts[d] = s.dicts[d].len() }
-    Mark { events: s.ts.len(), visits: s.visit_visitor.len(), visitors: s.visitor_hash.len(), dicts }
-}
-
 pub fn wal_path(dir: str, n: u64) -> str { std.path.join(dir, "wal-$n.log") }
-pub fn seg_path(dir: str, n: u64) -> str { std.path.join(dir, "seg-$n.bhs") }
+pub fn packs_path(dir: str) -> str { std.path.join(dir, "packs") }
+pub fn names_path(dir: str) -> str { std.path.join(dir, "names") }
 
 // ---- log records ----
 
@@ -49,7 +45,7 @@ pub fn push_hit(mut out: std.bytes.Bytes, h: Hit) {
         body.push_str(t)
     }
     out.push_u32_le(body.len().to_u32())
-    out.push_u64_le(std.hash.wyhash(body.view_of(), MAGIC.to_u64()))
+    out.push_u64_le(std.hash.wyhash(body.view_of(), LOG_KEY))
     out.push_bytes(body.view_of())
 }
 
@@ -60,7 +56,7 @@ pub fn read_hit(b: [u8], at: u64) -> Option<(Hit, u64)> {
     let start = at + 12
     if len < 12 || start + len > b.len { return .None }
     let body = b[start..start + len]
-    if std.hash.wyhash(body, MAGIC.to_u64()) != std.bytes.load_u64_le(b, at + 4) { return .None }
+    if std.hash.wyhash(body, LOG_KEY) != std.bytes.load_u64_le(b, at + 4) { return .None }
     let texts: Vec<str> = []
     let p: u64 = 12
     for _ in 0..DIMS {
@@ -76,121 +72,70 @@ pub fn read_hit(b: [u8], at: u64) -> Option<(Hit, u64)> {
 
 // ---- packs ----
 
-priv fn put_u32s(mut out: std.bytes.Bytes, xs: [u32]) { for x in xs { out.push_u32_le(x) } }
+/// How much of every file is permanent, and a checksum of what the latest pack added to each.
+@derive(Copy)
+pub struct Pack { all: Mark = Mark {}, settled: u64 = 0, names: u64 = 0, base: u64 = 0, sums: [u64; 15] = [0; 15] }
 
-pub fn encode_pack(s: Store, from: Mark) -> std.bytes.Bytes {
-    let to = mark_of(s)
-    let out = std.bytes.Bytes.with_capacity(256 + (to.events - from.events) * 16 + (to.visits - from.visits) * 32)
-    out.push_u32_le(MAGIC)
-    out.push_u64_le(to.events - from.events)
-    out.push_u64_le(to.visits - from.visits)
-    out.push_u64_le(to.visitors - from.visitors)
-    for d in 0..DIMS { out.push_u64_le(to.dicts[d] - from.dicts[d]) }
-    for d in 0..DIMS {
-        for c in from.dicts[d]..to.dicts[d] {
-            let text = s.dicts[d].value(c)
-            out.push_u32_le(text.len.to_u32())
-            out.push_bytes(text)
-        }
-    }
-    for v in from.visitors..to.visitors { out.push_u64_le(s.visitor_hash[v]) }
-    put_u32s(mut out, s.visit_visitor.view_of()[from.visits..to.visits])
-    put_u32s(mut out, s.visit_entry.view_of()[from.visits..to.visits])
-    for d in 0..DIMS - SOURCE { put_u32s(mut out, s.visit_facts[d].view_of()[from.visits..to.visits]) }
-    put_u32s(mut out, s.ts.view_of()[from.events..to.events])
-    put_u32s(mut out, s.visit.view_of()[from.events..to.events])
-    put_u32s(mut out, s.page.view_of()[from.events..to.events])
-    put_u32s(mut out, s.event.view_of()[from.events..to.events])
-    let sum = std.hash.wyhash(out.view_of(), MAGIC.to_u64())
+/// One for each column, then the names.
+const SUMS: u64 = COLUMNS + 1
+/// Eight bytes each: the pack's number, five counts, the checksums, the first visitor who can still come back, and a
+/// checksum of all that.
+const PACK_BYTES: u64 = (8 + SUMS) * 8
+
+pub fn encode_pack(p: Pack, n: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(PACK_BYTES)
+    for x in [n, p.all.events, p.all.visits, p.all.visitors, p.settled, p.names] { out.push_u64_le(x) }
+    for x in p.sums { out.push_u64_le(x) }
+    out.push_u64_le(p.base)
+    let sum = std.hash.wyhash(out.view_of(), PACK_KEY)
     out.push_u64_le(sum)
     out
 }
 
-priv fn take_u32s(mut into: Vec<u32>, b: [u8], at: u64, n: u64) -> u64 {
-    for i in 0..n { into.push(std.bytes.load_u32_le(b, at + i * 4)) }
-    at + n * 4
+/// Reads record `n`, or `None` if it is missing, cut short or altered.
+pub fn read_pack(b: [u8], n: u64) -> Option<Pack> {
+    if (n + 1) * PACK_BYTES > b.len { return .None }
+    let r = b[n * PACK_BYTES..(n + 1) * PACK_BYTES]
+    let end = PACK_BYTES - 8
+    if std.hash.wyhash(r[0..end], PACK_KEY) != std.bytes.load_u64_le(r, end) || std.bytes.load_u64_le(r, 0) != n { return .None }
+    let p = Pack {
+        all: Mark { events: std.bytes.load_u64_le(r, 8), visits: std.bytes.load_u64_le(r, 16), visitors: std.bytes.load_u64_le(r, 24) },
+        settled: std.bytes.load_u64_le(r, 32), names: std.bytes.load_u64_le(r, 40), base: std.bytes.load_u64_le(r, end - 8),
+    }
+    for k in 0..SUMS { p.sums[k] = std.bytes.load_u64_le(r, 48 + k * 8) }
+    .Some(p)
 }
 
-/// Adds a pack's rows to `s`. The checksum covers every byte, so the contents are trusted once it matches.
-pub fn decode_pack(mut s: Store, b: [u8], path: str) fails { Damaged } {
-    if b.len < 100 || std.bytes.load_u32_le(b, 0) != MAGIC { fail Damaged { path: path.clone(), why: "not a Bloodcount pack" } }
-    let end = b.len - 8
-    if std.hash.wyhash(b[0..end], MAGIC.to_u64()) != std.bytes.load_u64_le(b, end) {
-        fail Damaged { path: path.clone(), why: "checksum does not match" }
-    }
-    let events = std.bytes.load_u64_le(b, 4)
-    let visits = std.bytes.load_u64_le(b, 12)
-    let visitors = std.bytes.load_u64_le(b, 20)
-    let at: u64 = 28 + DIMS * 8
-    for d in 0..DIMS {
-        for _ in 0..std.bytes.load_u64_le(b, 28 + d * 8) {
-            let n = std.bytes.load_u32_le(b, at).to_u64()
-            let _ = s.dicts[d].intern(b[at + 4..at + 4 + n])
-            at += 4 + n
-        }
-    }
-    for _ in 0..visitors {
-        let h = std.bytes.load_u64_le(b, at)
-        s.visitor_ids.insert(h, s.visitor_hash.len().to_u32())
-        s.visitor_hash.push(h)
-        s.last_seen.push(0)
-        s.last_visit.push(0)
-        at += 8
-    }
-    at = take_u32s(mut s.visit_visitor, b, at, visits)
-    at = take_u32s(mut s.visit_entry, b, at, visits)
-    for d in 0..DIMS - SOURCE { at = take_u32s(mut s.visit_facts[d], b, at, visits) }
-    for _ in 0..visits { s.visit_exit.push(0) }
-    let first = s.ts.len()
-    at = take_u32s(mut s.ts, b, at, events)
-    at = take_u32s(mut s.visit, b, at, events)
-    at = take_u32s(mut s.page, b, at, events)
-    at = take_u32s(mut s.event, b, at, events)
-    for i in first..s.ts.len() {
-        let visit = s.visit[i]
-        let v = s.visit_visitor[visit.to_u64()].to_u64()
-        s.last_seen[v] = s.ts[i]
-        s.last_visit[v] = visit
-        s.visit_exit[visit.to_u64()] = s.page[i]
-    }
+/// How many bytes of column `c` a pack covers.
+priv fn Pack.bytes(p: Pack, c: u64) -> u64 {
+    if c == C_PERSON { p.all.visitors * 8 } else if c == C_EXIT { p.settled * 4 } else if c < PER_VISIT { p.all.events * 4 } else { p.all.visits * 4 }
 }
+
+priv fn damaged(path: str, why: str) -> Damaged { Damaged { path: path.clone(), why: why.clone() } }
 
 // ---- opening and saving ----
-
-/// Adds the row counts at the top of a pack. They are only a hint here; `decode_pack` checks the file.
-priv fn add_sizes(mut to: Mark, path: str) needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
-    let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let size = std.sys.Fs.size(fd)?
-    let head = std.bytes.Bytes.new()
-    let _ = std.sys.Fs.read_at(fd, 0, 28, mut head)?
-    if head.len() < 28 { fail Damaged { path: path.clone(), why: "cut short" } }
-    // No count can be larger than the file, so a damaged one can't ask for endless memory.
-    to.events += std.num.min(size / 16, std.bytes.load_u64_le(head.view_of(), 4))
-    to.visits += std.num.min(size / 32, std.bytes.load_u64_le(head.view_of(), 12))
-    to.visitors += std.num.min(size / 8, std.bytes.load_u64_le(head.view_of(), 20))
-}
 
 /// Reads a site back from `dir`, creating it if it is new.
 pub fn open_log(dir: str, seed: u64, pack_at: u64) -> (Store, Log) needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
     std.sys.Fs.make_dir_all(dir)?
+    if std.sys.Fs.exists(std.path.join(dir, "seg-0.bhs"))? { fail damaged(dir, "it was made by an older version, which kept events in another format") }
     let store = Store.new(seed)
+    let packed = Pack {}
     let seq: u64 = 0
-    // Growing a column copies it and leaves spare room, so make space for everything first.
-    let coming = Mark { events: 0, visits: 0, visitors: 0, dicts: [0; 8] }
-    while std.sys.Fs.exists(seg_path(dir, seq))? {
-        add_sizes(mut coming, seg_path(dir, seq))?
-        seq += 1
+    if std.sys.Fs.exists(packs_path(dir))? {
+        let bytes = std.sys.Fs.read(packs_path(dir))?
+        let packs: Vec<Pack> = []
+        while read_pack(bytes.view_of(), packs.len()) is .Some(p) { packs.push(p) }
+        seq = packs.len()
+        // A crash can cut the last record short, but then its log is still there.
+        if seq * PACK_BYTES < bytes.len() && !std.sys.Fs.exists(wal_path(dir, seq))? { fail damaged(packs_path(dir), "a record does not match its checksum") }
+        if seq > 0 {
+            load(mut store, dir, packs.view_of())?
+            packed = packs[seq - 1]
+        }
     }
-    if seq > 0 { store.reserve(coming.events, coming.visits, coming.visitors) }
-    // One buffer for every file, because freed ones tend to stay with the program.
-    let bytes = std.bytes.Bytes.new()
-    for n in 0..seq {
-        bytes.clear()
-        std.sys.Fs.read_into(seg_path(dir, n), mut bytes)?
-        decode_pack(mut store, bytes.view_of(), seg_path(dir, n))?
-    }
-    let packed = mark_of(store)
+    let named: [u64; 8] = [0; 8]
+    for d in 0..DIMS { named[d] = store.dicts[d].len() }
     let good: u64 = 0
     let logged: u64 = 0
     let wal = wal_path(dir, seq)
@@ -203,16 +148,53 @@ pub fn open_log(dir: str, seed: u64, pack_at: u64) -> (Store, Log) needs { std.s
             logged += 1
         }
     }
-    // A crash can leave behind a log whose pack was already written.
+    // A crash can leave behind a log that was already packed.
     if seq > 0 {
         let old = wal_path(dir, seq - 1)
         if std.sys.Fs.exists(old)? { std.sys.Fs.remove(old)? }
     }
     let log = Log {
         dir: dir.clone(), seq, good, logged, pending: std.bytes.Bytes.new(), waiting: 0,
-        packed, pack_at,
+        packed, named, pack_at,
     }
     (store, log)
+}
+
+/// Checks every permanent byte and rebuilds what is kept in memory.
+priv fn load(mut s: Store, dir: str, packs: [Pack]) needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    let last = packs[packs.len - 1]
+    for k in 0..SUMS {
+        let path = if k == COLUMNS { names_path(dir) } else { column_path(dir, k) }
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+        let bad = false
+        let from: u64 = 0
+        for p in packs {
+            let to = if k == COLUMNS { p.names } else { p.bytes(k) }
+            if to < from || to > map.len() || std.hash.wyhash(map.view_of()[from..to], PACK_KEY) != p.sums[k] {
+                bad = true
+                break
+            }
+            from = to
+        }
+        if k == COLUMNS && !bad { read_names(mut s, map.view_of()[0..last.names]) }
+        close_map(move map)
+        if bad { fail damaged(path, "checksum does not match") }
+    }
+    for p in packs { s.marks.push(p.all) }
+    s.kept = last.all
+    s.settled = last.settled
+    let cols = Cols.open(dir, s.kept)?
+    s.remember(cols, last.base)
+    cols.close()
+}
+
+priv fn read_names(mut s: Store, b: [u8]) {
+    let at: u64 = 0
+    while at < b.len {
+        let n = std.bytes.load_u32_le(b, at + 1).to_u64()
+        let _ = s.dicts[b[at].to_u64()].intern(b[at + 5..at + 5 + n])
+        at += 5 + n
+    }
 }
 
 /// Adds one event to memory and queues it for the next `save`.
@@ -223,10 +205,10 @@ pub fn record(mut s: Store, mut log: Log, h: Hit) {
 }
 
 /// Makes every event so far survive a power cut. If it fails, nothing is lost from memory and it can be retried.
-pub fn save(s: Store, mut log: Log) needs { std.sys.Fs } fails { std.sys.IoError } {
-    // A failed pack leaves these counts alone, so the retry packs again. It must never go back to the log,
-    // because a half-finished pack may exist and hide it.
-    if log.logged + log.waiting >= log.pack_at { return pack(s, mut log)? }
+pub fn save(mut s: Store, mut log: Log) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // A failed pack changes nothing that counts, so the retry packs again. It must never go back to the log, because a
+    // half-finished pack may turn out to be whole and hide it.
+    if log.logged + log.waiting >= log.pack_at { return pack(mut s, mut log)? }
     if log.waiting == 0 { return }
     let fd: std.os.Fd = std.sys.Fs.open(wal_path(log.dir, log.seq), .Append)?
     defer std.sys.Fs.close_quiet(move fd)
@@ -241,25 +223,89 @@ pub fn save(s: Store, mut log: Log) needs { std.sys.Fs } fails { std.sys.IoError
     log.pending.clear()
 }
 
-priv fn pack(s: Store, mut log: Log) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let bytes = encode_pack(s, log.packed)
-    std.sys.Fs.write_durable(seg_path(log.dir, log.seq), bytes.view_of(), .Stable)?
-    let old = wal_path(log.dir, log.seq)
-    log.packed = mark_of(s)
+/// Writes `bytes` at `at` and makes sure they reach the disk before anything written later.
+priv fn put(path: str, at: u64, bytes: [u8], how: std.os.SyncMode) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if bytes.len > 0 { let _ = std.sys.Fs.write_at(fd, at, bytes)? }
+    std.sys.Fs.sync(fd, how)?
+}
+
+priv fn pack(mut s: Store, mut log: Log) needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.spill(log.dir)?
+    let next = Pack { all: s.kept, settled: s.settled, names: log.packed.names, base: s.people.base }
+    let bytes = std.bytes.Bytes.new()
+    for c in 0..COLUMNS {
+        let from = log.packed.bytes(c)
+        let size = next.bytes(c) - from
+        bytes.clear()
+        let fd: std.os.Fd = std.sys.Fs.open(column_path(log.dir, c), .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        // Rows may have been written at any time since the last pack, so they are read back for the checksum.
+        if size > 0 && std.sys.Fs.read_at(fd, from, size, mut bytes)? != size { fail std.sys.IoError { path: column_path(log.dir, c), kind: .Invalid } }
+        next.sums[c] = std.hash.wyhash(bytes.view_of(), PACK_KEY)
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+    bytes.clear()
+    for d in 0..DIMS {
+        for c in log.named[d]..s.dicts[d].len() {
+            let text = s.dicts[d].value(c)
+            bytes.push_byte(d.to_u8())
+            bytes.push_u32_le(text.len.to_u32())
+            bytes.push_bytes(text)
+        }
+    }
+    put(names_path(log.dir), next.names, bytes.view_of(), .Ordered)?
+    next.sums[COLUMNS] = std.hash.wyhash(bytes.view_of(), PACK_KEY)
+    next.names += bytes.len()
+    // The log must exist while the record is being written, because that is how a cut-short record is told from damage.
+    let wal = wal_path(log.dir, log.seq)
+    if log.good == 0 { put(wal, 0, "", .Ordered)? }
+    if log.seq == 0 { put(packs_path(log.dir), 0, "", .Ordered)? }
+    if log.good == 0 || log.seq == 0 { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(log.dir))? }
+    put(packs_path(log.dir), log.seq * PACK_BYTES, encode_pack(next, log.seq).view_of(), .Stable)?
+    s.marks.push(next.all)
+    log.packed = next
+    for d in 0..DIMS { log.named[d] = s.dicts[d].len() }
     log.seq += 1
     log.good = 0
     log.logged = 0
     log.waiting = 0
     log.pending.clear()
     // If this fails the next open removes it.
-    std.sys.Fs.remove(old) catch { std.sys.IoError { .. } => () }
+    std.sys.Fs.remove(wal) catch { std.sys.IoError { .. } => () }
 }
 
 pub fn Log.set_pack_at(mut log: Log, events: u64) { log.pack_at = events }
 
-/// Writes all of `s` to the empty folder `dir` and returns its log.
-pub fn write_new(s: Store, dir: str, pack_at: u64) -> Log needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
-    let (_, log) = open_log(dir, 0, pack_at)?
-    pack(s, mut log)?
-    log
+/// Copies the events at or after `cutoff` to the empty folder `dir`, the same as if nothing earlier had ever arrived.
+/// Text, visits and visitors that only older events used are gone from it. `cols` must hold all of `s`.
+pub fn copy_since(s: Store, cols: Cols, cutoff: u32, dir: str, pack_at: u64) -> (Store, Log) needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    let (out, log) = open_log(dir, s.dicts[0].seed, pack_at)?
+    let codes: Vec<Vec<u32>> = []
+    for d in 0..DIMS { codes.push(Vec.filled(s.dicts[d].len(), UNSEEN)) }
+    let (ts, visit, page, event, who, person) = (cols.col(C_TS), cols.col(C_VISIT), cols.col(C_PAGE), cols.col(C_EVENT), cols.col(C_WHO), cols.col(C_PERSON))
+    for i in cols.row_at(cutoff)..cols.all.events {
+        let v = cell(visit, i).to_u64()
+        let to_page = recode(s, mut out, mut codes, PAGE, cell(page, i))
+        let to_event = recode(s, mut out, mut codes, EVENT, cell(event, i))
+        if out.arrive(cell(ts, i), std.bytes.load_u64_le(person, cell(who, v).to_u64() * 8), to_page, to_event) {
+            for d in SOURCE..DIMS {
+                let code = recode(s, mut out, mut codes, d, cell(cols.codes_of(d), v))
+                out.visit_facts[d - SOURCE].push(code)
+            }
+        }
+        if out.ts.len() >= PACK_AT * 5 { pack(mut out, mut log)? }
+    }
+    pack(mut out, mut log)?
+    (out, log)
+}
+
+const UNSEEN: u32 = std.u32.MAX
+
+@inline
+priv fn recode(from: Store, mut to: Store, mut codes: Vec<Vec<u32>>, d: u64, old: u32) -> u32 {
+    let k = old.to_u64()
+    if codes[d][k] == UNSEEN { codes[d][k] = to.dicts[d].intern(from.dicts[d].value(k)) }
+    codes[d][k]
 }

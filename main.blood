@@ -154,22 +154,25 @@ priv fn export(args: [str], dir: str) needs { std.sys.Fs, std.sys.Random, std.sy
     if args.len < 3 { fail Usage { why: "export needs a site id and a file" } }
     let state = open_state(dir)?
     let .Some(at) = state.find(args[1]) else { fail Usage { why: "no site ${args[1]}" } }
+    let cols = state.sites[at].read()?
+    defer cols.close()
     let s = state.sites[at].store
+    let (ts, visit, page, event, who) = (cols.col(C_TS), cols.col(C_VISIT), cols.col(C_PAGE), cols.col(C_EVENT), cols.col(C_WHO))
     let fd: std.os.Fd = std.sys.Fs.open(args[2], .Truncate)?
     defer std.sys.Fs.close_quiet(move fd)
     let out = std.bytes.Bytes.with_capacity(1 << 20)
     out.push_str("ts,visit,visitor,page,event,source,campaign,country,browser,system,device,entry\n")
     for i in 0..s.len() {
-        let v = s.visit[i].to_u64()
-        out.push_u64(s.ts[i].to_u64())
+        let v = cell(visit, i).to_u64()
+        out.push_u64(cell(ts, i).to_u64())
         out.push_byte(',')
         out.push_u64(v)
         out.push_byte(',')
-        out.push_u64(s.visit_visitor[v].to_u64())
-        push_cell(mut out, s.dicts[PAGE].value(s.page[i].to_u64()))
-        push_cell(mut out, s.dicts[EVENT].value(s.event[i].to_u64()))
-        for d in SOURCE..DIMS { push_cell(mut out, s.dicts[d].value(s.visit_facts[d - SOURCE][v].to_u64())) }
-        push_cell(mut out, s.dicts[PAGE].value(s.visit_entry[v].to_u64()))
+        out.push_u64(cell(who, v).to_u64())
+        push_cell(mut out, s.dicts[PAGE].value(cell(page, i).to_u64()))
+        push_cell(mut out, s.dicts[EVENT].value(cell(event, i).to_u64()))
+        for d in SOURCE..DIMS { push_cell(mut out, s.dicts[d].value(cell(cols.codes_of(d), v).to_u64())) }
+        push_cell(mut out, s.dicts[PAGE].value(cell(cols.codes_of(ENTRY), v).to_u64()))
         out.push_byte('\n')
         if out.len() > 1_000_000 {
             std.sys.Fs.write_all(fd, out.view_of())?

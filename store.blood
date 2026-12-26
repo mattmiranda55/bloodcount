@@ -1,4 +1,7 @@
-/// One site's events as columns in memory. Facts that stay the same for a whole visit are stored once per visit.
+/// One site's events as columns. Facts that stay the same for a whole visit are stored once per visit.
+///
+/// Only recent rows are held here. `columns.blood` moves the rest to files, where queries read them. What always stays
+/// in memory is small: every distinct text, and who has visited since visitor numbers last changed.
 namespace bloodcount
 
 /// What the text columns describe, and the index of each one's `Dict`.
@@ -25,8 +28,59 @@ pub struct Hit {
     pub texts: Vec<str>,
 }
 
+/// Visitors get a new hash this often, so they can't be followed for longer.
+pub const ROTATE_SECONDS: u64 = 30 * 86_400
+
+/// The visitors who can still come back: those seen since hashes last changed.
+struct People {
+    /// The number of the first one.
+    base: u64,
+    hashes: Vec<u64>,
+    seen: Vec<u32>,
+    visit: Vec<u32>,
+    /// Open addressing: place in the lists above + 1, or 0 for empty.
+    slots: Vec<u32>,
+}
+
+pub fn People.new(base: u64) -> People { People { base, hashes: [], seen: [], visit: [], slots: Vec.filled(64, 0) } }
+
+/// Where `hash` is, or the empty slot where it belongs.
+@inline
+priv fn People.slot(p: People, hash: u64) -> u64 {
+    let mask = p.slots.len() - 1
+    let at = std.hash.wymix(hash, 0x9E3779B97F4A7C15) & mask
+    while p.slots[at] != 0 && p.hashes[p.slots[at].to_u64() - 1] != hash { at = (at + 1) & mask }
+    at
+}
+
+/// Adds someone new and returns their place.
+pub fn People.join(mut p: People, hash: u64) -> u64 {
+    if (p.hashes.len() + 1) * 2 > p.slots.len() {
+        let size = p.slots.len() * 2
+        p.slots = Vec.filled(size, 0)
+        for k in 0..p.hashes.len() {
+            let at = p.slot(p.hashes[k])
+            p.slots[at] = (k + 1).to_u32()
+        }
+    }
+    let at = p.slot(hash)
+    p.hashes.push(hash)
+    p.seen.push(0)
+    p.visit.push(0)
+    p.slots[at] = p.hashes.len().to_u32()
+    p.hashes.len() - 1
+}
+
+/// How many of each there are.
+@derive(Copy, Eq, Show)
+pub struct Mark { pub events: u64 = 0, pub visits: u64 = 0, pub visitors: u64 = 0 }
+
 pub struct Store {
     pub dicts: Vec<Dict>,
+    /// What has moved to files. The columns below start after it.
+    pub kept: Mark,
+    /// Totals at some moments in the past, oldest first, to find what was known at a row without reading from the start.
+    pub marks: Vec<Mark>,
     /// One entry per event, in time order.
     pub ts: Vec<u32>,
     pub visit: Vec<u32>,
@@ -35,15 +89,18 @@ pub struct Store {
     /// One entry per visit.
     pub visit_visitor: Vec<u32>,
     pub visit_entry: Vec<u32>,
-    /// The page of the latest event. Worked out again when loading, not saved.
-    pub visit_exit: Vec<u32>,
     /// `visit_facts[d - SOURCE]` holds dimension `d`.
     pub visit_facts: Vec<Vec<u32>>,
+    /// The page of the latest event, and the visitor, for visits from `settled` on. Those before it have ended, so their
+    /// last page can't change any more.
+    pub settled: u64,
+    pub visit_exit: Vec<u32>,
+    open_visitor: Vec<u32>,
     /// One entry per visitor.
     pub visitor_hash: Vec<u64>,
-    last_seen: Vec<u32>,
-    last_visit: Vec<u32>,
-    visitor_ids: Map<u64, u32>,
+    pub people: People,
+    pub first_ts: u32,
+    pub last_ts: u32,
 }
 
 pub fn Store.new(seed: u64) -> Store {
@@ -54,132 +111,78 @@ pub fn Store.new(seed: u64) -> Store {
         if d >= SOURCE { facts.push([]) }
     }
     Store {
-        dicts, ts: [], visit: [], page: [], event: [],
-        visit_visitor: [], visit_entry: [], visit_exit: [], visit_facts: facts,
-        visitor_hash: [], last_seen: [], last_visit: [], visitor_ids: Map.new(),
+        dicts, kept: Mark {}, marks: [], ts: [], visit: [], page: [], event: [],
+        visit_visitor: [], visit_entry: [], visit_facts: facts, settled: 0, visit_exit: [], open_visitor: [],
+        visitor_hash: [], people: People.new(0), first_ts: 0, last_ts: 0,
     }
-}
-
-/// Makes room for this many more of each, plus a little for new arrivals.
-pub fn Store.reserve(mut s: Store, events: u64, visits: u64, visitors: u64) {
-    let e = events + events / 16
-    let v = visits + visits / 16
-    let p = visitors + visitors / 16
-    s.ts.reserve(e)
-    s.visit.reserve(e)
-    s.page.reserve(e)
-    s.event.reserve(e)
-    s.visit_visitor.reserve(v)
-    s.visit_entry.reserve(v)
-    s.visit_exit.reserve(v)
-    for d in 0..s.visit_facts.len() { s.visit_facts[d].reserve(v) }
-    s.visitor_hash.reserve(p)
-    s.last_seen.reserve(p)
-    s.last_visit.reserve(p)
-    s.visitor_ids.reserve(p)
 }
 
 @inline
-pub fn Store.len(s: Store) -> u64 { s.ts.len() }
+pub fn Store.len(s: Store) -> u64 { s.kept.events + s.ts.len() }
+
+@inline
+pub fn Store.visits(s: Store) -> u64 { s.kept.visits + s.visit_visitor.len() }
+
+@inline
+pub fn Store.visitors(s: Store) -> u64 { s.kept.visitors + s.visitor_hash.len() }
+
+pub fn Store.total(s: Store) -> Mark { Mark { events: s.len(), visits: s.visits(), visitors: s.visitors() } }
 
 /// Adds one event. The same events in the same order always build the same store.
 pub fn Store.add(mut s: Store, h: Hit) {
-    // Time never runs backwards here, so a range of time is always a range of rows.
-    let n = s.ts.len()
-    let ts = if n > 0 && s.ts[n - 1] > h.ts { s.ts[n - 1] } else { h.ts }
     let page = s.dicts[PAGE].intern(h.texts[PAGE])
     let event = s.dicts[EVENT].intern(h.texts[EVENT])
-
-    let known = s.visitor_ids.lookup(h.visitor)
-    let visitor = known ?? s.visitor_hash.len().to_u32()
-    if known.is_none() {
-        s.visitor_ids.insert(h.visitor, visitor)
-        s.visitor_hash.push(h.visitor)
-        s.last_seen.push(0)
-        s.last_visit.push(0)
-    }
-    let v = visitor.to_u64()
-    if known.is_none() || ts - s.last_seen[v] > VISIT_GAP {
-        s.last_visit[v] = s.visit_visitor.len().to_u32()
-        s.visit_visitor.push(visitor)
-        s.visit_entry.push(page)
-        s.visit_exit.push(page)
+    if s.arrive(h.ts, h.visitor, page, event) {
         for d in SOURCE..DIMS {
             let code = s.dicts[d].intern(h.texts[d])
             s.visit_facts[d - SOURCE].push(code)
         }
     }
-    s.last_seen[v] = ts
-    s.visit_exit[s.last_visit[v].to_u64()] = page
+}
+
+/// Adds an event's row. If it begins a visit this returns true, and the caller must add that visit's facts.
+pub fn Store.arrive(mut s: Store, at: u32, hash: u64, page: u32, event: u32) -> bool {
+    // Time never runs backwards here, so a range of time is always a range of rows.
+    let first = s.len() == 0
+    let ts = if !first && s.last_ts > at { s.last_ts } else { at }
+    if first { s.first_ts = ts }
+    if first || ts.to_u64() / ROTATE_SECONDS != s.last_ts.to_u64() / ROTATE_SECONDS { s.people = People.new(s.visitors()) }
+    s.last_ts = ts
+
+    let found = s.people.slots[s.people.slot(hash)].to_u64()
+    let known = found != 0
+    let k = if known { found - 1 } else { s.people.join(hash) }
+    if !known { s.visitor_hash.push(hash) }
+    let begins = !known || ts - s.people.seen[k] > VISIT_GAP
+    if begins {
+        let visitor = (s.people.base + k).to_u32()
+        s.people.visit[k] = s.visits().to_u32()
+        s.visit_visitor.push(visitor)
+        s.visit_entry.push(page)
+        s.visit_exit.push(page)
+        s.open_visitor.push(visitor)
+    }
+    let visit = s.people.visit[k]
+    s.people.seen[k] = ts
+    s.visit_exit[visit.to_u64() - s.settled] = page
     s.ts.push(ts)
-    s.visit.push(s.last_visit[v])
+    s.visit.push(visit)
     s.page.push(page)
     s.event.push(event)
+    begins
 }
 
-/// The first row at or after `ts`.
-pub fn Store.row_at(s: Store, ts: u32) -> u64 {
-    loop (lo: u64 = 0, hi: u64 = s.ts.len()) {
-        if lo >= hi { break lo }
-        let mid = lo + (hi - lo) / 2
-        if s.ts[mid] < ts { continue(mid + 1, hi) } else { continue(lo, mid) }
-    }
-}
-
-/// The new number for each old one, handed out in the order they are first asked for.
-struct Renumber { to: Vec<u32>, next: u32 }
-
-const UNSEEN: u32 = std.u32.MAX
-
-priv fn Renumber.new(size: u64) -> Renumber { Renumber { to: Vec.filled(size, UNSEEN), next: 0 } }
-
-/// A copy holding only the events at or after `cutoff`, the same as if nothing earlier had ever arrived. Text,
-/// visits and visitors that only older events used are gone from it.
-pub fn Store.since(s: Store, cutoff: u32) -> Store {
-    let out = Store.new(s.dicts[0].seed)
-    let codes: Vec<Vec<u32>> = []
-    for d in 0..DIMS { codes.push(Vec.filled(s.dicts[d].len(), UNSEEN)) }
-    let visits = Renumber.new(s.visit_visitor.len())
-    let visitors = Renumber.new(s.visitor_hash.len())
-    for i in s.row_at(cutoff)..s.len() {
-        let page = recode(s, mut out, mut codes, PAGE, s.page[i])
-        let event = recode(s, mut out, mut codes, EVENT, s.event[i])
-        let visit = s.visit[i].to_u64()
-        let who = s.visit_visitor[visit].to_u64()
-        if visitors.to[who] == UNSEEN {
-            visitors.to[who] = visitors.next
-            out.visitor_ids.insert(s.visitor_hash[who], visitors.next)
-            out.visitor_hash.push(s.visitor_hash[who])
-            out.last_seen.push(0)
-            out.last_visit.push(0)
-            visitors.next += 1
+/// How many visits from `settled` on have ended, up to the first that hasn't.
+pub fn Store.ended(s: Store) -> u64 {
+    let n: u64 = 0
+    while n < s.open_visitor.len() {
+        let who = s.open_visitor[n].to_u64()
+        // Visitors from before hashes last changed can't come back.
+        if who >= s.people.base {
+            let k = who - s.people.base
+            if s.people.visit[k].to_u64() == s.settled + n && s.last_ts - s.people.seen[k] <= VISIT_GAP { break }
         }
-        let person = visitors.to[who]
-        if visits.to[visit] == UNSEEN {
-            visits.to[visit] = visits.next
-            out.visit_visitor.push(person)
-            out.visit_entry.push(page)
-            out.visit_exit.push(page)
-            for d in SOURCE..DIMS {
-                let code = recode(s, mut out, mut codes, d, s.visit_facts[d - SOURCE][visit])
-                out.visit_facts[d - SOURCE].push(code)
-            }
-            visits.next += 1
-        }
-        out.last_seen[person.to_u64()] = s.ts[i]
-        out.visit_exit[visits.to[visit].to_u64()] = page
-        out.last_visit[person.to_u64()] = visits.to[visit]
-        out.ts.push(s.ts[i])
-        out.visit.push(visits.to[visit])
-        out.page.push(page)
-        out.event.push(event)
+        n += 1
     }
-    out
-}
-
-@inline
-priv fn recode(from: Store, mut to: Store, mut codes: Vec<Vec<u32>>, d: u64, old: u32) -> u32 {
-    let at = old.to_u64()
-    if codes[d][at] == UNSEEN { codes[d][at] = to.dicts[d].intern(from.dicts[d].value(at)) }
-    codes[d][at]
+    n
 }

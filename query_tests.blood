@@ -6,6 +6,8 @@ fn traffic(seed: u64, n: u64) -> Store { spread(seed, n, 900) }
 /// The same with up to `gap` seconds between events.
 fn spread(seed: u64, n: u64, gap: u64) -> Store {
     let s = Store.new(seed)
+    let c = Cols.of(s)
+    defer c.close()
     let x = seed * 2 + 1
     let ts: u32 = 1_700_000_000
     for _ in 0..n {
@@ -96,7 +98,10 @@ fn slow_panel(s: Store, rows: [u64], d: u64) -> Map<str, (u64, u64)> {
 
 test "every number matches a slow and obvious recount" (seed: u64) {
     provide { std.tasks.PoolTasks } {
-        let s = traffic(seed + 1, 260)
+        // Two days, or two months to cross a rotation of visitor numbers.
+        let s = spread(seed + 1, 260, if seed % 2 == 0 { 900 } else { 60_000 })
+        let c = Cols.of(s)
+        defer c.close()
         let from = s.ts[40] + 7
         let to = s.ts[220] + 3
         let points: Vec<u32> = []
@@ -109,14 +114,14 @@ test "every number matches a slow and obvious recount" (seed: u64) {
         for filters in sets {
             let rows = matching(s, from, to, filters.view_of())
             let ask = Ask { points: points.clone(), to, filters: filters.clone(), limit: 50 }
-            let got = answer(s, ask)
+            let got = answer(s, c, ask)
             // However the work is cut up, the answer is the same.
             for grain in [Grain { rows: 1, visits: 1 }, Grain { rows: 7, visits: 3 }, Grain { rows: 40, visits: 11 }] {
-                assert answer(s, ask, grain) == got
-                assert headline(s, from, to, filters.view_of(), grain) == got.totals
+                assert answer(s, c, ask, grain) == got
+                assert headline(s, c, from, to, filters.view_of(), grain) == got.totals
             }
             assert got.totals == slow_totals(s, rows.view_of())
-            assert got.totals == headline(s, from, to, filters.view_of())
+            assert got.totals == headline(s, c, from, to, filters.view_of())
             for p in 0..points.len() {
                 let end = if p + 1 < points.len() { points[p + 1] } else { to }
                 let inside: Vec<u64> = rows.filter { i => s.ts[i] >= points[p] && s.ts[i] < end }
@@ -139,10 +144,12 @@ test "every number matches a slow and obvious recount" (seed: u64) {
 test "panels keep only the leaders" {
     provide { std.tasks.PoolTasks } {
         let s = traffic(3, 200)
+        let c = Cols.of(s)
+        defer c.close()
         let ask = Ask { points: [s.ts[0]], to: std.u32.MAX, filters: [], limit: 50 }
-        let all = answer(s, ask)
+        let all = answer(s, c, ask)
         ask.limit = 3
-        let few = answer(s, ask)
+        let few = answer(s, c, ask)
         for d in 0..=EXIT {
             assert few.panels[d].len() == std.num.min(3u64, all.panels[d].len())
             for k in 0..few.panels[d].len() { assert few.panels[d][k] == all.panels[d][k] }
@@ -153,17 +160,22 @@ test "panels keep only the leaders" {
 test "an empty site and an empty range answer zero" {
     provide { std.tasks.PoolTasks } {
         let none = Ask { points: [0], to: 10, filters: [Filter { dim: PAGE, value: "/" }], limit: 5 }
-        assert answer(Store.new(1), none).totals == Totals {}
-        assert answer(traffic(1, 20), none).totals == Totals {}
-        assert live(Store.new(1), 0).visitors == 0
+        for s in [Store.new(1), traffic(1, 20)] {
+            let c = Cols.of(s)
+            defer c.close()
+            assert answer(s, c, none).totals == Totals {}
+            assert live(s, c, std.u32.MAX).visitors == 0
+        }
     }
 }
 
 test "live counts each recent visitor once, on their latest page" {
     let s = traffic(5, 120)
+    let c = Cols.of(s)
+    defer c.close()
     let from = s.ts[90]
     let rows = matching(s, from, std.u32.MAX, [])
-    let got = live(s, from)
+    let got = live(s, c, from)
     assert got.visitors == slow_totals(s, rows.view_of()).visitors
     let sum: u64 = 0
     for r in got.pages { sum += r.count }

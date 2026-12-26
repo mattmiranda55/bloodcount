@@ -45,23 +45,24 @@ priv fn busier(a: (Trail, u32), b: (Trail, u32)) -> bool {
 ///
 /// Each chunk of visits reads only the rows that can hold them. Full trails are then dealt out by hash, so that equal
 /// ones meet on the same core and each core's leaders are true leaders.
-pub fn journeys(s: Store, from: u32, to: u32, filters: [Filter], length: u64, limit: u64, grain: Grain = GRAIN) -> Journeys needs { std.tasks.Tasks } {
-    let span = span_of(s, from, to, grain)
-    let keep = chosen(s, span, filters)
+pub fn journeys(s: Store, c: Cols, from: u32, to: u32, filters: [Filter], length: u64, limit: u64, grain: Grain = GRAIN) -> Journeys needs { std.tasks.Tasks } {
+    let span = span_of(c, from, to, grain)
+    let keep = chosen(s, c, span, filters)
     let rows = chunks(span.lo, span.hi, grain.rows / 4 + 1)
-    let ranges = std.tasks.par_map_dynamic(rows, 1) { c => visit_range(s, c.0, c.1) }
-    let dealt = std.tasks.par_map_dynamic(chunks(span.base, span.base + span.visits, grain.visits), 1) { c =>
-        let trails: Vec<Trail> = Vec.filled(c.1 - c.0, Trail {})
+    let (visit_of, page, event_of) = (c.col(C_VISIT), c.col(C_PAGE), c.col(C_EVENT))
+    let ranges = std.tasks.par_map_dynamic(rows, 1) { r => range_of(visit_of, r.0, r.1) }
+    let dealt = std.tasks.par_map_dynamic(chunks(span.base, span.base + span.visits, grain.visits), 1) { g =>
+        let trails: Vec<Trail> = Vec.filled(g.1 - g.0, Trail {})
         for r in 0..rows.len() {
-            if ranges[r].0 >= c.1 || ranges[r].0 + ranges[r].1 <= c.0 { continue }
+            if ranges[r].0 >= g.1 || ranges[r].0 + ranges[r].1 <= g.0 { continue }
             for i in rows[r].0..rows[r].1 {
-                let visit = s.visit[i].to_u64()
-                if visit < c.0 || visit >= c.1 { continue }
+                let visit = cell(visit_of, i).to_u64()
+                if visit < g.0 || visit >= g.1 { continue }
                 if keep is .Some(k) && k[visit - span.base] == 0 { continue }
-                let event = s.event[i]
-                let t = trails[visit - c.0]
-                t.follow(if event == 0 { s.page[i] * 2 } else { event * 2 + 1 }, length)
-                trails[visit - c.0] = t
+                let event = cell(event_of, i)
+                let t = trails[visit - g.0]
+                t.follow(if event == 0 { cell(page, i) * 2 } else { event * 2 + 1 }, length)
+                trails[visit - g.0] = t
             }
         }
         let hands: Vec<Vec<Trail>> = []

@@ -82,6 +82,8 @@ test "goals, returning visitors and busy hours match a slow and obvious recount"
     provide { std.tasks.PoolTasks } {
         // About 23 days, so many runs cross a rotation of visitor numbers.
         let s = spread(seed + 1, 220, 18_000)
+        let cols = Cols.of(s)
+        defer cols.close()
         let from = s.ts[30] + 7
         let to = s.ts[200] + 3
         let mid = s.ts[120] / 3600 * 3600
@@ -110,9 +112,9 @@ test "goals, returning visitors and busy hours match a slow and obvious recount"
                 for end in [to, day_begins(clock, unit_of(clock, s.ts[190], 86_400))] {
                     let inside: Vec<u64> = rows.filter { i => s.ts[i] < end }
                     let picked = if filters.is_empty() { inside } else { matching(s, from, end, filters.view_of()) }
-                    let got = insights(s, from, end, clock, goals.view_of(), filters.view_of())
+                    let got = insights(s, cols, from, end, clock, goals.view_of(), filters.view_of())
                     for grain in [Grain { rows: 1, visits: 1 }, Grain { rows: 7, visits: 3 }] {
-                        assert insights(s, from, end, clock, goals.view_of(), filters.view_of(), grain) == got
+                        assert insights(s, cols, from, end, clock, goals.view_of(), filters.view_of(), grain) == got
                     }
                     assert got.hours == slow_hours(s, picked.view_of(), clock)
                     for g in 0..goals.len() { assert got.goals[g] == slow_reach(s, picked.view_of(), goals[g]) }
@@ -128,11 +130,15 @@ test "an empty site or range has no insights, and all of time is not slow" {
         let utc: Vec<Shift> = [Shift { at: 0, offset: 0 }]
         let goals: Vec<Goal> = [Goal { name: "x", steps: [step("page", "*")] }]
         for s in [Store.new(1), traffic(1, 20)] {
-            let got = insights(s, 0, 10, utc.view_of(), goals.view_of(), [])
+            let cols = Cols.of(s)
+            defer cols.close()
+            let got = insights(s, cols, 0, 10, utc.view_of(), goals.view_of(), [])
             assert got.returning.is_empty() && got.goals == [[0]] && got.hours.len() == 168
         }
         let s = traffic(1, 20)
-        let got = insights(s, 0, std.u32.MAX, utc.view_of(), goals.view_of(), [])
+        let cols = Cols.of(s)
+        defer cols.close()
+        let got = insights(s, cols, 0, std.u32.MAX, utc.view_of(), goals.view_of(), [])
         assert got.returning.len() < 40 && got.goals[0][0] > 0
     }
 }
