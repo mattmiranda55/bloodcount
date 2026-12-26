@@ -128,6 +128,16 @@ test "every number matches a slow and obvious recount" (seed: u64) {
                 let want = slow_totals(s, inside.view_of())
                 assert got.points[p] == Point { at: points[p], views: want.views, visitors: want.visitors }
             }
+            // With this many points the work takes several waves, and visits go on from one to the next.
+            let fine: Vec<u32> = []
+            for k in 0..150 { fine.push(from + (to - from) / 150 * k.to_u32()) }
+            let close = answer(s, c, Ask { points: fine.clone(), to, filters: filters.clone(), limit: 50 }, Grain { rows: 1, visits: 5 })
+            assert close.totals == got.totals && close.panels == got.panels
+            for p in 0..fine.len() {
+                let end = if p + 1 < fine.len() { fine[p + 1] } else { to }
+                let want = slow_totals(s, rows.filter({ i => s.ts[i] >= fine[p] && s.ts[i] < end }).view_of())
+                assert close.points[p] == Point { at: fine[p], views: want.views, visitors: want.visitors }
+            }
             for d in 0..=EXIT {
                 let want = slow_panel(s, rows.view_of(), d)
                 assert got.panels[d].len() == want.len()
@@ -136,6 +146,30 @@ test "every number matches a slow and obvious recount" (seed: u64) {
                     assert want.lookup(row.name) == .Some((row.count, row.visitors))
                     assert k == 0 || got.panels[d][k - 1].count >= row.count
                 }
+            }
+        }
+    }
+}
+
+test "every panel is right when all of them have many names" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let s = Store.new(1)
+        let x = seed * 2 + 1
+        for i in 0..400 {
+            x = std.hash.wymix(x, 0x9E3779B97F4A7C15) | 1
+            let texts: Vec<str> = []
+            for d in 0..DIMS { texts.push(if d == EVENT && i % 3 != 0 { "" } else { "n${std.hash.wymix(x, d + 11) % (30 + d * 3)}" }) }
+            s.add(Hit { ts: (1_700_000_000 + i * 300).to_u32(), visitor: (x >> 50) % 60 + 1, texts })
+        }
+        let c = Cols.of(s)
+        defer c.close()
+        let rows = matching(s, 0, std.u32.MAX, [])
+        for grain in [GRAIN, Grain { rows: 5, visits: 3 }] {
+            let got = answer(s, c, Ask { points: [s.ts[0]], to: std.u32.MAX, filters: [], limit: 60 }, grain)
+            for d in 0..=EXIT {
+                let want = slow_panel(s, rows.view_of(), d)
+                assert got.panels[d].len() == want.len() && want.len() > 25
+                for row in got.panels[d] { assert want.lookup(row.name) == .Some((row.count, row.visitors)) }
             }
         }
     }

@@ -148,7 +148,7 @@ pub fn Store.read(mut s: Store, dir: str) -> Cols needs { std.sys.Fs } fails { s
 /// Rebuilds what a store keeps in memory about recent visitors. `base` is the first one who can still come back.
 pub fn Store.remember(mut s: Store, c: Cols, base: u64) {
     let (ts, visit, page, who, person) = (c.col(C_TS), c.col(C_VISIT), c.col(C_PAGE), c.col(C_WHO), c.col(C_PERSON))
-    s.people = People.new(base)
+    s.people = People.with_room(base, c.all.visitors - base)
     if c.all.events == 0 { return }
     s.first_ts = cell(ts, 0)
     s.last_ts = cell(ts, c.all.events - 1)

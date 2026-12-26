@@ -52,7 +52,8 @@ on a busy server only share a link with people you trust not to keep it working 
 - **Storage:** each fact is its own column. Facts that stay the same for a whole visit, such as country and browser, are
   stored once per visit, so an event takes 16 bytes.
 - **Memory:** events stay on disk, and queries read just the columns and dates they need. What stays in memory is every
-  distinct page, source and so on, and the visitors since hashes last changed, at most 30 days ago.
+  distinct page, source and so on, and the visitors since hashes last changed, at most 30 days ago. Large queries work in
+  small rounds, and most of the memory they used goes back to the system after about five quiet seconds.
 - **Safety:** new events are written to a checksummed log and synced about five times a second, then packed into
   permanent column files. The tests cut the power before and after every disk write and check that no saved event is
   lost or counted twice.
@@ -66,21 +67,25 @@ on a busy server only share a link with people you trust not to keep it working 
 Measured on an Apple M5 with 10 cores, using made-up traffic. Times are for everything on the dashboard at once,
 including three goals, journeys and the comparison with the period before, and are the middle of several runs.
 
-| Events stored | 7 days | 30 days | 90 days | Memory at start | After 90-day questions | Start-up | Disk |
-|---|---|---|---|---|---|---|---|
-| 1 million | 5 ms | 15 ms | 19 ms | 6 MB | 49 MB | under 0.1 s | 41 MB |
-| 10 million | 17 ms | 34 ms | 89 ms | 33 MB | 302 MB | 0.1 s | 294 MB |
-| 50 million | 42 ms | 152 ms | 393 ms | 130 MB | 544 MB | 0.4 s | 1.4 GB |
+| Events stored | 7 days | 30 days | 90 days | Memory at start | Right after 90-day questions | Once quiet | Start-up | Disk |
+|---|---|---|---|---|---|---|---|---|
+| 1 million | 5 ms | 15 ms | 19 ms | 4 MB | 50 MB | 29 MB | under 0.1 s | 41 MB |
+| 10 million | 16 ms | 36 ms | 98 ms | 23 MB | 151 MB | 94 MB | 0.1 s | 294 MB |
+| 50 million | 46 ms | 170 ms | 478 ms | 98 MB | 474 MB | 231 MB | 0.4 s | 1.4 GB |
+
+Most of the memory right after a question is already free, but macOS keeps it with the program for a while. With that
+switched off (`MallocLargeCache=0`), 90-day questions about 50 million events peaked at 189 MB, and 101 MB was left
+afterwards. That setting made them a little slower.
 
 These are with the files already in the system's cache, which isn't counted as memory here because the system takes it
 back when other programs need it. With nothing cached, the first question about 50 million events took 0.1 s for 7 days,
 0.4 s for 30 and 1.0 s for 90, and starting took 1.6 s. A site with 200 million events, 5.8 GB on disk, also worked: it
-started with 0.5 GB of memory and answered in 0.2, 0.8 and 1.9 s.
+started with 0.4 GB of memory and answered in 0.2, 0.8 and 2.3 s.
 
 Each goal has to read the whole range. With 50 million events that adds about 10 ms for a goal with a few exact pages or
 events, and 60 ms for one whose steps match most page views.
 
-It received 185,000 events a second from 64 connections on the same machine, with none lost; a real network will be
+It received about 175,000 events a second from 64 connections on the same machine, with none lost; a real network will be
 slower. On a real Vue site the script made no measurable difference to page load, even when the analytics server took
 400 ms to answer.
 
@@ -116,7 +121,7 @@ What to keep in mind:
 - Umami does more: revenue, session replay, heatmaps, teams and so on. It also stores more about each event, and its
   indexes, most of its disk use, serve those features too.
 - Memory isn't in the table because PostgreSQL uses what it is given. Here that was between 2.5 and 6.2 GB while busy,
-  against 0.3 GB for Bloodcount after a 90-day question.
+  against 0.15 GB for Bloodcount after a 90-day question.
 - PostgreSQL was given 4 GB of cache and more parallel workers than usual. Umami ran as one process, and can run as several.
 - Umami can use ClickHouse for large sites, which should be much faster than PostgreSQL. That wasn't tested.
 - Umami saves each event before it replies. Bloodcount replies first and saves about 0.2 seconds later.

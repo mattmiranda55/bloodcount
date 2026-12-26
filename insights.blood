@@ -149,16 +149,16 @@ priv fn returning(s: Store, c: Cols, span: Span, keep: Option<Vec<u8>>, clock: [
 
     // The day each new visitor is followed from, counted from 1, or 0 if the filters leave them out.
     let starts = std.tasks.par_map_dynamic(chunks(0, count, 1), 1) { d =>
-        let mark = d.1.to_u32()
+        let mark = d.1.to_u16()
         let .Some(k) = keep else { return Vec.filled(known[d.1] - known[d.0], mark) }
-        let out: Vec<u32> = Vec.filled(known[d.1] - known[d.0], 0)
+        let out: Vec<u16> = Vec.filled(known[d.1] - known[d.0], 0)
         for v in visits[d.0]..visits[d.1] {
             let who = cell(visitor, v).to_u64()
             if who >= known[d.0] && k[v - span.base] != 0 { out[who - known[d.0]] = mark }
         }
         out
     }
-    let day_of: Vec<u32> = Vec.with_capacity(known[count] - known[0])
+    let day_of: Vec<u16> = Vec.with_capacity(known[count] - known[0])
     let out: Vec<Cohort> = []
     for d in 0..count {
         let size: u64 = 0
@@ -224,39 +224,48 @@ priv fn reach(s: Store, c: Cols, whole: Span, keep: Option<Vec<u8>>, goal: Goal)
 
 /// Adds the visitors of one period to `counts`.
 priv fn reach_in(c: Cols, span: Span, keep: Option<Vec<u8>>, pages: [u8], events: [u8], mut counts: Vec<u64>) needs { std.tasks.Tasks } {
+    // Each hand gets a range of visitors, small enough that a visitor's place in it fits in 24 bits.
     let shift: u64 = 0
-    while span.people >> shift >= 64 { shift += 1 }
+    while shift < 24 && span.people >> shift >= 64 { shift += 1 }
+    let hands: Vec<Hand> = []
+    for _ in 0..(span.people >> shift) + 1 { hands.push(Hand { done: Vec.filled(1u64 << shift, 0), sums: Vec.filled(MOST_STEPS, 0) }) }
     let (visit_of, page, event_of, visitor) = (c.col(C_VISIT), c.col(C_PAGE), c.col(C_EVENT), c.col(C_WHO))
-    let dealt = std.tasks.par_map_dynamic(chunks(span.lo, span.hi, span.grain.rows), 1) { r =>
-        let hands: Vec<Vec<u64>> = []
-        for _ in 0..64 { hands.push([]) }
-        for i in r.0..r.1 {
-            let event = cell(event_of, i).to_u64()
-            let mask = if event == 0 { pages[cell(page, i).to_u64()] } else { events[event] }
-            if mask == 0 { continue }
-            let visit = cell(visit_of, i).to_u64()
-            if keep is .Some(k) && k[visit - span.kept_from] == 0 { continue }
-            let who = cell(visitor, visit).to_u64() - span.first_who
-            hands[who >> shift].push(who << 8 | mask.to_u64())
+    let rows = chunks(span.lo, span.hi, span.grain.rows)
+    let at: u64 = 0
+    while at < rows.len() {
+        let end = wave_end(at, rows.len())
+        let dealt = std.tasks.par_map_dynamic(rows.view_of()[at..end], 1) { r =>
+            let cards: Vec<Vec<u32>> = []
+            for _ in 0..hands.len() { cards.push([]) }
+            for i in r.0..r.1 {
+                let event = cell(event_of, i).to_u64()
+                let mask = if event == 0 { pages[cell(page, i).to_u64()] } else { events[event] }
+                if mask == 0 { continue }
+                let visit = cell(visit_of, i).to_u64()
+                if keep is .Some(k) && k[visit - span.kept_from] == 0 { continue }
+                let who = cell(visitor, visit).to_u64() - span.first_who
+                cards[who >> shift].push(((who & ((1u64 << shift) - 1)) << 8 | mask.to_u64()).to_u32())
+            }
+            cards
         }
-        hands
-    }
-    let parts = std.tasks.par_map_dynamic(chunks(0, 64, 1), 1) { h =>
-        let done: Vec<u8> = Vec.filled(1u64 << shift, 0)
-        let sums: Vec<u64> = Vec.filled(MOST_STEPS, 0)
-        for hands in dealt {
-            for x in hands[h.0] {
-                let who = (x >> 8) & ((1u64 << shift) - 1)
-                let step = done[who].to_u64()
-                if (x & 255) >> step & 1 == 1 {
-                    sums[step] += 1
-                    done[who] += 1
+        std.tasks.par_for_chunks_mut(mut hands, 1) { h, mut one =>
+            for cards in dealt {
+                for x in cards[h] {
+                    let who = (x >> 8).to_u64()
+                    let step = one[0].done[who].to_u64()
+                    if (x & 255) >> step.to_u32() & 1 == 1 {
+                        one[0].sums[step] += 1
+                        one[0].done[who] += 1
+                    }
                 }
             }
         }
-        sums
+        at = end
     }
-    for p in parts {
-        for k in 0..counts.len() { counts[k] += p[k] }
+    for h in hands {
+        for k in 0..counts.len() { counts[k] += h.sums[k] }
     }
 }
+
+/// How far each visitor of one hand has got, and how many got as far as each step.
+struct Hand { done: Vec<u8>, sums: Vec<u64> }

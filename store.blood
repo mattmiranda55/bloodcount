@@ -44,6 +44,13 @@ struct People {
 
 pub fn People.new(base: u64) -> People { People { base, hashes: [], seen: [], visit: [], slots: Vec.filled(64, 0) } }
 
+/// With room for `count` people, so that adding them doesn't copy the lists over and over.
+pub fn People.with_room(base: u64, count: u64) -> People {
+    let size: u64 = 64
+    while count * 2 + 2 > size { size *= 2 }
+    People { base, hashes: Vec.with_capacity(count), seen: Vec.with_capacity(count), visit: Vec.with_capacity(count), slots: Vec.filled(size, 0) }
+}
+
 /// Where `hash` is, or the empty slot where it belongs.
 @inline
 priv fn People.slot(p: People, hash: u64) -> u64 {

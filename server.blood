@@ -135,6 +135,7 @@ priv fn stats(mut st: State, at: u64, body: [u8], now: u32) -> http.Response nee
         }
     }
     let began = std.sys.Clock.now()
+    st.used_memory = true
     let cols = st.sites[at].read() catch { std.sys.IoError { path, .. } => return failed("could not read $path") }
     let store = st.sites[at].store
     let before = headline(store, cols, q.before, q.points[0], filters.view_of())

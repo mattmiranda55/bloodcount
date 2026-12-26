@@ -35,12 +35,15 @@ of concept, and Umami (JavaScript on Postgres) is the one to beat. It replaces a
 8. Goals with steps, returning visitors, busiest hours and exit pages: done, checked against slow recounts.
 9. Journeys and read-only share links: done. `tools/umami/compare.py` now times Umami's own reports as well.
 10. Events on disk instead of in memory: done. Memory with 50 million events went from 2.0 GB to 0.13 GB.
+11. Less memory for large queries: done. They work in rounds and the server hands memory back when it is quiet. With 50
+    million events, what a 90-day question leaves behind went from about 0.5 GB to 0.23 GB, for about 10% more time.
 
 ## Known gaps
 
 - Nothing limits how often someone with a share link can ask for numbers.
 - Goals follow a visitor across visits, but not past the change of visitor numbers every 30 days.
-- The working memory of a large query is kept for the next one, not handed back.
+- macOS keeps some of the memory a large query freed even after the server hands it back. Handing it back hasn't been
+  tried on Linux.
 - Every distinct page, source and so on stays in memory for good.
 - Data from before events moved to column files can't be read, and is refused.
 - Queries wait for each other and for the daily deletion of old events, which takes about 1 s with 50 million events.
