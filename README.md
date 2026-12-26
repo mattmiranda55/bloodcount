@@ -18,7 +18,7 @@ blood build -o bloodcount
 Add a site in the dashboard, then put its script on your pages:
 
 ```html
-<script defer src="https://your-server/script.js" data-site="SITE_ID"></script>
+<script async src="https://your-server/script.js" data-site="SITE_ID"></script>
 ```
 
 Page changes in single-page apps are picked up automatically. To record a custom event, add `data-track="signup"` to

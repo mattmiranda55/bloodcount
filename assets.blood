@@ -402,7 +402,7 @@ function siteForm(form, cancel) {
 function openSetup() {
   const site = state.sites.find((s) => s.id === state.site);
   $("setup-title").textContent = `Set up ${site.name}`;
-  $("snippet").textContent = `<script defer src="${location.origin}/script.js" data-site="${site.id}"></script>`;
+  $("snippet").textContent = `<script async src="${location.origin}/script.js" data-site="${site.id}"></script>`;
   $("delete-name").textContent = site.name;
   $("confirm").value = "";
   $("delete").disabled = true;
