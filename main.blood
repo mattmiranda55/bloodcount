@@ -89,7 +89,9 @@ priv fn serve(args: [str], dir: str) needs {
     provide { App.Live(shared.share()) } {
         // New events are written and synced together a few times a second, so a power cut loses at most that much.
         http.serve_on_signals(listener, signals, http.ServeOptions { tick_ms: .Some(200) }, { _ =>
-            for p in std.sync.Shared.with_mutex(shared, { mut st => st.save_all() }) { std.sys.Stdio.eprintln("bloodcount: $p") }
+            let now = seconds_now()
+            let problems = std.sync.Shared.with_mutex(shared, { mut st => st.upkeep(now) })
+            for p in problems { std.sys.Stdio.eprintln("bloodcount: $p") }
             .Continue
         })?
     }

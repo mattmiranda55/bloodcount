@@ -120,3 +120,59 @@ pub fn Store.row_at(s: Store, ts: u32) -> u64 {
         if s.ts[mid] < ts { continue(mid + 1, hi) } else { continue(lo, mid) }
     }
 }
+
+/// The new number for each old one, handed out in the order they are first asked for.
+struct Renumber { to: Vec<u32>, next: u32 }
+
+const UNSEEN: u32 = std.u32.MAX
+
+priv fn Renumber.new(size: u64) -> Renumber { Renumber { to: Vec.filled(size, UNSEEN), next: 0 } }
+
+/// A copy holding only the events at or after `cutoff`, the same as if nothing earlier had ever arrived. Text,
+/// visits and visitors that only older events used are gone from it.
+pub fn Store.since(s: Store, cutoff: u32) -> Store {
+    let out = Store.new(s.dicts[0].seed)
+    let codes: Vec<Vec<u32>> = []
+    for d in 0..DIMS { codes.push(Vec.filled(s.dicts[d].len(), UNSEEN)) }
+    let visits = Renumber.new(s.visit_visitor.len())
+    let visitors = Renumber.new(s.visitor_hash.len())
+    for i in s.row_at(cutoff)..s.len() {
+        let page = recode(s, mut out, mut codes, PAGE, s.page[i])
+        let event = recode(s, mut out, mut codes, EVENT, s.event[i])
+        let visit = s.visit[i].to_u64()
+        let who = s.visit_visitor[visit].to_u64()
+        if visitors.to[who] == UNSEEN {
+            visitors.to[who] = visitors.next
+            out.visitor_ids.insert(s.visitor_hash[who], visitors.next)
+            out.visitor_hash.push(s.visitor_hash[who])
+            out.last_seen.push(0)
+            out.last_visit.push(0)
+            visitors.next += 1
+        }
+        let person = visitors.to[who]
+        if visits.to[visit] == UNSEEN {
+            visits.to[visit] = visits.next
+            out.visit_visitor.push(person)
+            out.visit_entry.push(page)
+            for d in SOURCE..DIMS {
+                let code = recode(s, mut out, mut codes, d, s.visit_facts[d - SOURCE][visit])
+                out.visit_facts[d - SOURCE].push(code)
+            }
+            visits.next += 1
+        }
+        out.last_seen[person.to_u64()] = s.ts[i]
+        out.last_visit[person.to_u64()] = visits.to[visit]
+        out.ts.push(s.ts[i])
+        out.visit.push(visits.to[visit])
+        out.page.push(page)
+        out.event.push(event)
+    }
+    out
+}
+
+@inline
+priv fn recode(from: Store, mut to: Store, mut codes: Vec<Vec<u32>>, d: u64, old: u32) -> u32 {
+    let at = old.to_u64()
+    if codes[d][at] == UNSEEN { codes[d][at] = to.dicts[d].intern(from.dicts[d].value(at)) }
+    codes[d][at]
+}

@@ -39,7 +39,27 @@ use the same browser are counted as one person.
 - **Safety:** new events are written to a checksummed log and synced about five times a second, then packed into
   permanent column files. The tests cut the power before and after every disk write and check that no saved event is
   lost or counted twice.
-- **Limits:** all events are held in memory, and old data can't be trimmed by date yet.
+- **Old events:** each site can keep everything or only the last 30 days to 2 years. Deleting old events also happens
+  in a way that a power cut can't leave half done.
+- **Limits:** all events are held in memory, about 40 bytes each. Very large sites pause for a moment once a day while
+  old events are deleted.
+
+## Speed
+
+Measured on an Apple M5 with 10 cores, using made-up traffic. Times are for everything on the dashboard at once,
+including the comparison with the period before, and are the middle of several runs.
+
+| Events stored | 7 days | 30 days | 90 days | Memory | Start-up |
+|---|---|---|---|---|---|
+| 1 million | 3 ms | 10 ms | 11 ms | 0.1 GB | under 0.1 s |
+| 10 million | 12 ms | 24 ms | 49 ms | 0.5 GB | 0.2 s |
+| 50 million | 34 ms | 104 ms | 234 ms | 2.0 GB | 1.2 s |
+
+It received 185,000 events a second from 64 connections on the same machine, with none lost; a real network will be
+slower. On a real Vue site the script made no measurable difference to page load, even when the analytics server took
+400 ms to answer.
+
+It has not been compared side by side with Umami or other analytics tools.
 
 ## Work on it
 

@@ -1,0 +1,140 @@
+namespace bloodcount
+
+test "a trimmed store is the same as one that never saw the older events" (seed: u64) {
+    let s = traffic(seed + 1, 200)
+    for from in [0u64, 1, 50, 137, 199, 200] {
+        let cutoff = if from == 200 { std.u32.MAX } else { s.ts[from] }
+        let fresh = Store.new(9)
+        for i in s.row_at(cutoff)..s.len() {
+            let visit = s.visit[i].to_u64()
+            let texts: Vec<str> = []
+            for d in 0..DIMS { texts.push(text_at(s, d, i)) }
+            fresh.add(Hit { ts: s.ts[i], visitor: s.visitor_hash[s.visit_visitor[visit].to_u64()], texts })
+        }
+        let kept = s.since(cutoff)
+        assert dump(kept) == dump(fresh)
+        // Later events must carry on the same visits.
+        for i in 0..5 {
+            let h = sample(i)
+            h.ts = s.ts[199] + i.to_u32() * 700
+            h.visitor = i + 1
+            kept.add(h)
+            fresh.add(h)
+        }
+        assert dump(kept) == dump(fresh)
+    }
+}
+
+const START: u32 = 1_700_000_000
+
+/// A site with one event a day for ten days, spread over several files so that it can be half deleted.
+fn ten_days(mut st: State) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Damaged } {
+    let _ = st.create("Mine", "")?
+    st.sites[0].log.set_pack_at(3)
+    for i in 0..10 {
+        let h = sample(i)
+        h.ts = START + i.to_u32() * DAY_SECONDS
+        st.sites[0].record(h)
+        st.sites[0].save()?
+    }
+}
+
+fn calm(e_path: str) -> std.sys.IoError { std.sys.IoError { path: e_path.clone(), kind: .Invalid } }
+
+/// Deletes old events while the power can fail at any write.
+layer TrimCuts: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Random } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+        try {
+            let st = open_state("/data", .None)?
+            ten_days(mut st)?
+            st.keep(0, 4)?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/data"))?
+        } catch { Damaged { path, .. } => fail calm(path), std.sys.IoError { path, .. } => fail calm(path) }
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let st = try { open_state("/data", .None)? } catch { Damaged { path, .. } => fail calm(path), std.sys.IoError { path, .. } => fail calm(path) }
+        if !st.trim_all(START + 10 * DAY_SECONDS).is_empty() { fail calm("trim") }
+        let h = sample(1)
+        h.ts = START + 10 * DAY_SECONDS
+        st.sites[0].record(h)
+        st.sites[0].save()?
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let st = try { open_state("/data", .None)? } catch { Damaged { .. } => return false, std.sys.IoError { path, .. } => fail calm(path) }
+        if st.sites.len() != 1 { return false }
+        let n = st.sites[0].store.len()
+        // All ten, the four that are recent enough, or those plus the new one.
+        if n != 10 && n != 4 && n != 5 { return false }
+        if st.sites[0].store.ts[0] != START + (if n == 10 { 0 } else { 6 * DAY_SECONDS }) { return false }
+        // Trying again must finish the job, and it must stay finished.
+        if !st.trim_all(START + 10 * DAY_SECONDS).is_empty() { return false }
+        let again = try { open_state("/data", .None)? } catch { Damaged { .. } => return false, std.sys.IoError { path, .. } => fail calm(path) }
+        again.sites[0].store.len() == (if n == 5 { 5 } else { 4 })
+    }
+}
+
+test "a power cut while deleting old events leaves all of them or only the recent ones" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, TrimCuts } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+    }
+}
+
+test "a failed switch never strands new events in a folder nobody opens" {
+    for at in 1..=60 { for seed in 0..4 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+            let st = open_state("/data", .None)?
+            ten_days(mut st)?
+            st.keep(0, 4)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 << 30, meta_eio_at: at })
+            let _ = st.trim_all(START + 10 * DAY_SECONDS)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 << 30 })
+            let h = sample(3)
+            h.ts = START + 10 * DAY_SECONDS
+            st.sites[0].record(h)
+            assert st.save_all().is_empty()
+            let n = st.sites[0].store.len()
+            assert n == 11 || n == 5
+            std.sim.Disk.crash(seed)
+            let again = open_state("/data", .None)?
+            assert dump(again.sites[0].store) == dump(st.sites[0].store)
+        }
+    } }
+}
+
+test "nothing is deleted unless a limit is set and passed" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let st = open_state("/data", .None)?
+        ten_days(mut st)?
+        assert st.trim_all(START + 900 * DAY_SECONDS).is_empty()
+        assert st.sites[0].store.len() == 10
+        st.keep(0, 30)?
+        assert st.trim_all(START + 10 * DAY_SECONDS).is_empty()
+        assert st.sites[0].store.len() == 10
+    }
+}
+
+// The simulated disk removes a folder in one step, so a half-removed one has to be made by hand.
+test "a half-removed old folder is ignored and cleaned up" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let st = open_state("/data", .None)?
+        ten_days(mut st)?
+        st.keep(0, 4)?
+        assert st.trim_all(START + 10 * DAY_SECONDS).is_empty()
+        assert st.sites[0].store.len() == 4
+        let old = "/data/site-${st.sites[0].info.id}"
+        assert !std.sys.Fs.exists(old)?
+        assert !std.sys.Fs.exists("$old.gone")?
+        std.sys.Fs.make_dir_all("$old.gone")?
+        std.sys.write_text("$old.gone/seg-1.bhs", "half of a pack")?
+        let again = open_state("/data", .None)?
+        assert dump(again.sites[0].store) == dump(st.sites[0].store)
+        assert !std.sys.Fs.exists("$old.gone")?
+    }
+}

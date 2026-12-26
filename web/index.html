@@ -16,12 +16,18 @@
     <button type="button" id="open-setup">Set up</button>
     <button type="button" id="open-add">Add site</button>
   </div>
-  <p class="live" id="live" hidden><span class="dot" aria-hidden="true"></span><span id="live-text"></span></p>
+  <button type="button" class="live" id="live" popovertarget="here" hidden><span class="dot" aria-hidden="true"></span><span id="live-text"></span></button>
+  <div id="here" popover><h2>On the site now</h2><p class="note">Active in the last 5 minutes, and the page they saw last.</p><div id="here-list"></div></div>
 </header>
 
 <main id="report" hidden>
   <div class="controls">
     <div class="ranges" id="ranges" role="group" aria-label="Time range"></div>
+    <form class="dates" id="dates" hidden>
+      <label class="hide" for="date-from">From</label><input type="date" id="date-from" required>
+      <span aria-hidden="true">to</span>
+      <label class="hide" for="date-to">To</label><input type="date" id="date-to" required>
+    </form>
     <div class="chips" id="chips"></div>
   </div>
   <div id="results">
@@ -55,6 +61,10 @@
   <pre id="snippet" tabindex="0"></pre>
   <div class="row"><button type="button" class="main" id="copy">Copy</button><button type="button" id="close-setup">Close</button></div>
   <p class="note">To record a custom event, add <code>data-track="signup"</code> to a button, or call <code>bloodcount.track("signup")</code>.</p>
+  <label class="keep">Keep events for
+    <select id="keep"><option value="0">Forever</option><option value="30">30 days</option><option value="90">90 days</option><option value="365">1 year</option><option value="730">2 years</option></select>
+  </label>
+  <p class="error" id="keep-error" role="alert" hidden></p>
   <details>
     <summary>Delete this site</summary>
     <form id="delete-form">

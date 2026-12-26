@@ -254,3 +254,10 @@ priv fn pack(s: Store, mut log: Log) needs { std.sys.Fs } fails { std.sys.IoErro
 }
 
 pub fn Log.set_pack_at(mut log: Log, events: u64) { log.pack_at = events }
+
+/// Writes all of `s` to the empty folder `dir` and returns its log.
+pub fn write_new(s: Store, dir: str, pack_at: u64) -> Log needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    let (_, log) = open_log(dir, 0, pack_at)?
+    pack(s, mut log)?
+    log
+}

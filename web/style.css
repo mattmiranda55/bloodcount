@@ -33,7 +33,9 @@ button:disabled { opacity: .5; cursor: default; }
 .top h1 svg { width: 19px; fill: var(--blood); }
 .site { display: flex; gap: 8px; min-width: 0; }
 .site select { max-width: 260px; text-overflow: ellipsis; }
-.live { margin-left: auto; color: var(--soft); display: flex; align-items: center; gap: 8px; }
+.live { margin-left: auto; color: var(--soft); display: flex; align-items: center; gap: 8px; border-color: transparent; background: none; }
+#here { width: min(380px, calc(100vw - 32px)); max-height: 70vh; border: 1px solid var(--rule); border-radius: 10px; background: var(--page); color: var(--ink); padding: 20px; inset: 64px max(24px, calc(50vw - 556px)) auto auto; }
+#here .note { margin: 2px 0 10px; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--soft); }
 .live.on .dot { background: var(--blood); animation: beat 1.6s ease-out infinite; }
 @keyframes beat { 0% { box-shadow: 0 0 0 0 var(--blood); } 70%, 100% { box-shadow: 0 0 0 7px transparent; } }
@@ -44,6 +46,8 @@ button:disabled { opacity: .5; cursor: default; }
 .ranges button + button { border-left: 1px solid var(--rule); }
 .ranges [aria-pressed="true"] { background: var(--ink); color: var(--page); }
 .ranges button:focus-visible { outline-offset: -4px; }
+.dates { display: flex; align-items: center; gap: 8px; }
+.dates input { width: auto; }
 .chips { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
 .chips button { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: var(--bar); border-color: transparent; }
 .chips button:hover { background: var(--bar-on); }
@@ -117,13 +121,15 @@ code { font: .92em ui-monospace, monospace; }
 .row { display: flex; gap: 8px; }
 .row button { flex: none; }
 .note { margin-top: 18px; color: var(--soft); }
-details { margin-top: 18px; border-top: 1px solid var(--rule); padding-top: 14px; }
+.keep { display: flex; align-items: center; gap: 10px; margin-top: 18px; border-top: 1px solid var(--rule); padding-top: 14px; }
+details { margin-top: 14px; border-top: 1px solid var(--rule); padding-top: 14px; }
 summary { cursor: pointer; }
 details form { margin-top: 12px; }
 
 @media (max-width: 760px) {
   .top, main, .error { padding-inline: 16px; }
-  .live { margin-left: 0; }
+  .live { margin-left: 0; padding-left: 0; }
+  #here { inset: 64px 16px auto auto; }
   .figures { grid-template-columns: 1fr 1fr; }
   .figure { padding-inline: 12px; }
   .figure:nth-child(odd) { border-left: 0; padding-left: 0; }

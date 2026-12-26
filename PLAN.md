@@ -25,11 +25,13 @@ of concept, and Umami (JavaScript on Postgres) is the one to beat. It replaces a
 2. Queries: done, checked against a slow recount and, on a million events, against DuckDB.
 3. Server and tracking script: done.
 4. Dashboard: done.
-5. Benchmarks: page load on a real site with and without the script, events received per second, and dashboard speed
-   with millions of events.
+5. Benchmarks: done; results are in the README. A side-by-side with Umami is still open.
+6. Queries on every core, exact memory on start-up, deleting old events, custom dates, live list: done.
 
 ## Known gaps
 
 - All events are held in memory.
-- Old data can't be deleted by date.
+- Queries and the daily deletion of old events hold up incoming events while they run: up to about 0.2 s and 1 s with
+  50 million events.
+- After old events are deleted, their memory is reused but not handed back until a restart.
 - The web server package doesn't give handlers the visitor's address, so a proxy has to supply it.

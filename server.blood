@@ -12,6 +12,7 @@ const R_DELETE: u32 = 7
 const R_STATS: u32 = 8
 const R_HEALTH: u32 = 9
 const R_LIVE: u32 = 10
+const R_CHANGE: u32 = 11
 
 /// Visitor hashes change this often, so nobody can be followed for longer.
 const ROTATE_SECONDS: u64 = 30 * 86_400
@@ -33,7 +34,10 @@ struct Question { points: Vec<u32>, to: u32, before: u32, limit: u64 = 10, filte
 struct Reply { now: Answer, before: Totals, live: u64, events: u64, micros: u64 }
 
 @derive(std.Json)
-struct SiteRow { id: str, name: str, domain: str, events: u64 }
+struct SiteRow { id: str, name: str, domain: str, events: u64, keep_days: u64, oldest: u32 }
+
+@derive(std.Json)
+struct SiteChange { keep_days: u64 }
 
 @derive(std.Json)
 struct Problem { error: str }
@@ -163,6 +167,7 @@ pub layer App.Live(move state: std.sync.Shared<std.sync.Mutex<State>>): http.App
         b.add(.Get, "/api/sites", R_SITES)?
         b.add(.Post, "/api/sites", R_CREATE)?
         b.add(.Delete, "/api/sites/{id}", R_DELETE)?
+        b.add(.Patch, "/api/sites/{id}", R_CHANGE)?
         b.add(.Post, "/api/stats/{id}", R_STATS)?
         b.add(.Get, "/api/live/{id}", R_LIVE)?
         b.add(.Get, "/healthz", R_HEALTH)?
@@ -195,7 +200,10 @@ priv fn respond(mut st: State, req: http.Request, now: u32) -> http.Response nee
         R_SITES => {
             let rows: Vec<SiteRow> = []
             for s in st.sites {
-                rows.push(SiteRow { id: s.info.id.clone(), name: s.info.name.clone(), domain: s.info.domain.clone(), events: s.store.len() })
+                rows.push(SiteRow {
+                    id: s.info.id.clone(), name: s.info.name.clone(), domain: s.info.domain.clone(), events: s.store.len(),
+                    keep_days: s.info.keep_days, oldest: if s.store.len() == 0 { 0 } else { s.store.ts[0] },
+                })
             }
             http.Response.json(200, rows)
         }
@@ -207,6 +215,13 @@ priv fn respond(mut st: State, req: http.Request, now: u32) -> http.Response nee
                 std.sys.IoError { path, .. } => failed("could not write $path")
                 Damaged { path, .. } => failed("$path is damaged")
             }
+        }
+        R_CHANGE => {
+            if !is_json(req) { return problem(415, "send JSON") }
+            let .Some(at) = st.find(id) else { return problem(404, "no such site") }
+            let c = std.json.decode_bytes<SiteChange>(req.body_bytes()) catch { std.json.Bad { .. } => return problem(400, "not a valid change") }
+            if c.keep_days > MOST_DAYS { return problem(400, "keep at most $MOST_DAYS days, or 0 for everything") }
+            try { st.keep(at, c.keep_days)?; http.Response.empty(204) } catch { std.sys.IoError { path, .. } => failed("could not write $path") }
         }
         R_DELETE => {
             let .Some(at) = st.find(id) else { return problem(404, "no such site") }

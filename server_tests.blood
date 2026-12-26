@@ -68,6 +68,12 @@ test "bad questions are refused, never a crash" {
             assert http.call(.Post, "/api/stats/none", LOCAL, r#"{"points":[1],"to":9,"before":0}"#).status == 404
             assert http.call(.Post, "/api/sites", LOCAL, r#"{"name":"x"}"#).status == 415
             assert http.call(.Post, "/api/sites", "$LOCAL$JSON", r#"{"name":"  "}"#).status == 400
+            assert http.call(.Patch, "/api/sites/$id", LOCAL, r#"{"keep_days":30}"#).status == 415
+            for c in ["{}", r#"{"keep_days":-1}"#, r#"{"keep_days":3651}"#] {
+                assert http.call(.Patch, "/api/sites/$id", "$LOCAL$JSON", c).status == 400
+            }
+            assert http.call(.Patch, "/api/sites/$id", "$LOCAL$JSON", r#"{"keep_days":30}"#).status == 204
+            assert body_text(http.call(.Get, "/api/sites", LOCAL)).contains("\"keep_days\":30")
             // Odd events must be stored or refused, not stop the server.
             for url in ["", "://", "https://", "#", "?", "https://x/%ff%00", "a b", "https://e.com/?utm_source=%zz&&=&utm_campaign"] {
                 assert http.call(.Post, "/api/send", MAC, event(id, url)).status == 202
