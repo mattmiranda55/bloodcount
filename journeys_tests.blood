@@ -1,0 +1,53 @@
+namespace bloodcount
+
+/// Each visit's steps, written out as text and cut to `length`, with how many visits share them.
+fn slow_journeys(s: Store, rows: [u64], length: u64) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for v in 0..s.visit_visitor.len() {
+        let steps: Vec<str> = []
+        for i in rows {
+            if s.visit[i].to_u64() != v { continue }
+            let step = if s.event[i] == 0 { "page ${text_at(s, PAGE, i)}" } else { "event ${text_at(s, EVENT, i)}" }
+            if steps.is_empty() || steps[steps.len() - 1] != step { steps.push(step) }
+        }
+        if steps.len() < length { continue }
+        let path = std.text.join(steps.slice(0, length), " > ")
+        let n = out.lookup(path) ?? 0
+        out.insert(path, n + 1)
+    }
+    out
+}
+
+test "journeys match a slow and obvious recount" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        // Close together, so visits are long enough to have five steps.
+        let s = spread(seed + 1, 300, 200)
+        let from = s.ts[30] + 7
+        let to = s.ts[270] + 3
+        let sets: Vec<Vec<Filter>> = [[], [Filter { dim: ENTRY, value: "/p1" }], [Filter { dim: PAGE, value: "/p4" }, Filter { dim: DEVICE, value: "d1" }], [Filter { dim: DEVICE, value: "no" }]]
+        for filters in sets {
+            let rows = matching(s, from, to, filters.view_of())
+            for length in 1..=LONGEST_JOURNEY {
+                let want = slow_journeys(s, rows.view_of(), length)
+                let got = journeys(s, from, to, filters.view_of(), length, 200)
+                for grain in [Grain { rows: 1, visits: 1 }, Grain { rows: 9, visits: 4 }, Grain { rows: 100, visits: 7 }] {
+                    assert journeys(s, from, to, filters.view_of(), length, 200, grain) == got
+                }
+                assert got.paths.len() == want.len()
+                let sum: u64 = 0
+                for k in 0..got.paths.len() {
+                    let names: Vec<str> = []
+                    for t in got.paths[k].steps { names.push("${t.by} ${t.value}") }
+                    assert want.lookup(std.text.join(names, " > ")) == .Some(got.paths[k].visits)
+                    assert k == 0 || got.paths[k - 1].visits >= got.paths[k].visits
+                    sum += got.paths[k].visits
+                }
+                assert got.visits == sum
+                let few = journeys(s, from, to, filters.view_of(), length, 3)
+                assert few.visits == got.visits && few.paths.len() == std.num.min(3u64, got.paths.len())
+                for k in 0..few.paths.len() { assert few.paths[k] == got.paths[k] }
+            }
+        }
+        assert journeys(s, 0, 10, [], 3, 5) == Journeys {}
+    }
+}

@@ -1,0 +1,103 @@
+/// The paths visitors take most often from the start of a visit.
+namespace bloodcount
+
+@derive(std.Json, Eq, Show)
+pub struct Journey { pub steps: Vec<Step>, pub visits: u64 }
+
+@derive(std.Json, Eq, Show)
+pub struct Journeys {
+    /// Visits with at least as many steps as were asked for.
+    pub visits: u64 = 0,
+    /// The most common first.
+    pub paths: Vec<Journey> = [],
+}
+
+pub const LONGEST_JOURNEY: u64 = 5
+
+/// The first steps of a visit. A step is a page or event code times two, plus one for events. Unused ones stay 0.
+@derive(Copy, Eq, std.Hash)
+struct Trail { ab: u64 = 0, cd: u64 = 0, e: u32 = 0, len: u32 = 0 }
+
+@inline
+priv fn Trail.at(t: Trail, k: u64) -> u32 {
+    if k < 2 { (t.ab >> (32 * k) & 0xFFFF_FFFF).to_u32() } else if k < 4 { (t.cd >> (32 * (k - 2)) & 0xFFFF_FFFF).to_u32() } else { t.e }
+}
+
+/// Adds a step unless the trail is full or already ends with it, as when a page is reloaded.
+@inline
+priv fn Trail.follow(mut t: Trail, step: u32, most: u64) {
+    let n = t.len.to_u64()
+    if n == most || (n > 0 && t.at(n - 1) == step) { return }
+    if n < 2 { t.ab |= step.to_u64() << (32 * n) } else if n < 4 { t.cd |= step.to_u64() << (32 * (n - 2)) } else { t.e = step }
+    t.len += 1
+}
+
+/// More visits first, then the path whose names were seen first, so the order never depends on how work was cut up.
+priv fn busier(a: (Trail, u32), b: (Trail, u32)) -> bool {
+    if a.1 != b.1 { return a.1 > b.1 }
+    for k in 0..LONGEST_JOURNEY {
+        if a.0.at(k) != b.0.at(k) { return a.0.at(k) < b.0.at(k) }
+    }
+    false
+}
+
+/// Counts how many visits began with each path of `length` steps. Shorter visits aren't in any path.
+///
+/// Each chunk of visits reads only the rows that can hold them. Full trails are then dealt out by hash, so that equal
+/// ones meet on the same core and each core's leaders are true leaders.
+pub fn journeys(s: Store, from: u32, to: u32, filters: [Filter], length: u64, limit: u64, grain: Grain = GRAIN) -> Journeys needs { std.tasks.Tasks } {
+    let span = span_of(s, from, to, grain)
+    let keep = chosen(s, span, filters)
+    let rows = chunks(span.lo, span.hi, grain.rows / 4 + 1)
+    let ranges = std.tasks.par_map_dynamic(rows, 1) { c => visit_range(s, c.0, c.1) }
+    let dealt = std.tasks.par_map_dynamic(chunks(span.base, span.base + span.visits, grain.visits), 1) { c =>
+        let trails: Vec<Trail> = Vec.filled(c.1 - c.0, Trail {})
+        for r in 0..rows.len() {
+            if ranges[r].0 >= c.1 || ranges[r].0 + ranges[r].1 <= c.0 { continue }
+            for i in rows[r].0..rows[r].1 {
+                let visit = s.visit[i].to_u64()
+                if visit < c.0 || visit >= c.1 { continue }
+                if keep is .Some(k) && k[visit - span.base] == 0 { continue }
+                let event = s.event[i]
+                let t = trails[visit - c.0]
+                t.follow(if event == 0 { s.page[i] * 2 } else { event * 2 + 1 }, length)
+                trails[visit - c.0] = t
+            }
+        }
+        let hands: Vec<Vec<Trail>> = []
+        for _ in 0..64 { hands.push([]) }
+        for t in trails {
+            if t.len.to_u64() == length { hands[std.hash.wymix(t.ab ^ 0x9E3779B97F4A7C15, t.cd ^ t.e.to_u64() ^ 0xD6E8FEB86659FD93) >> 58].push(t) }
+        }
+        hands
+    }
+    let parts = std.tasks.par_map_dynamic(chunks(0, 64, 1), 1) { h =>
+        let counts: Map<Trail, u32> = Map.new()
+        let total: u64 = 0
+        for hands in dealt {
+            for t in hands[h.0] {
+                counts.insert(t, (counts.lookup(t) ?? 0) + 1)
+                total += 1
+            }
+        }
+        let best: Vec<(Trail, u32)> = []
+        counts.for_each { t, n => best.insert_top_k((t, n), limit) { a, b => busier(a, b) } }
+        (total, best)
+    }
+    let out = Journeys {}
+    let best: Vec<(Trail, u32)> = []
+    for p in parts {
+        out.visits += p.0
+        for x in p.1 { best.insert_top_k(x, limit) { a, b => busier(a, b) } }
+    }
+    for x in best {
+        let steps: Vec<Step> = []
+        for k in 0..length {
+            let step = x.0.at(k)
+            let dim = if step & 1 == 1 { EVENT } else { PAGE }
+            steps.push(Step { by: if dim == EVENT { "event" } else { "page" }, value: s.dicts[dim].text((step >> 1).to_u64()) })
+        }
+        out.paths.push(Journey { steps, visits: x.1.to_u64() })
+    }
+    out
+}

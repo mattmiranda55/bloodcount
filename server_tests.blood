@@ -53,6 +53,8 @@ test "a page view travels from the script to the dashboard" {
             assert http.call(.Patch, "/api/sites/${info.id}", "$LOCAL$JSON", r#"{"goals":[{"name":"Prices","steps":[{"by":"page","value":"/pri*"},{"by":"event","value":"signup"}]}]}"#).status == 204
             let counted = http.call(.Post, "/api/stats/${info.id}", LOCAL, r#"{"points":[0],"to":4000000000,"before":0,"clock":[{"at":0,"offset":-18000}]}"#)
             assert body_text(counted).contains("\"goals\":[[1,0]]")
+            let walked = http.call(.Post, "/api/stats/${info.id}", LOCAL, r#"{"points":[0],"to":4000000000,"before":0,"journey":1}"#)
+            assert body_text(walked).contains(r#""paths":[{"steps":[{"by":"page","value":"/pricing"}],"visits":1}]"#)
             assert body_text(asked).contains("\"views\":1")
             assert std.sync.Shared.with_mutex(shared, { mut st => st.save_all() }).is_empty()
         }
@@ -113,6 +115,7 @@ test "bad questions are refused, never a crash" {
                 r#"{"points":[5],"to":4,"before":0}"#, r#"{"points":[5],"to":9,"before":6}"#, r#"{"points":[-1],"to":9,"before":0}"#,
                 r#"{"points":[1],"to":9,"before":0,"limit":201}"#, r#"{"points":[1],"to":99999999999,"before":0}"#,
                 r#"{"points":[1],"to":9,"before":0,"clock":[{"at":0,"offset":90000}]}"#, r#"{"points":[1],"to":9,"before":0,"clock":[{"at":5,"offset":0},{"at":5,"offset":0}]}"#,
+                r#"{"points":[1],"to":9,"before":0,"journey":6}"#,
                 r#"{"points":[1],"to":9,"before":0,"filters":[{"by":"nothing","value":""}]}"#,
             ] { assert http.call(.Post, "/api/stats/$id", LOCAL, q).status == 400 }
             assert http.call(.Post, "/api/stats/none", LOCAL, r#"{"points":[1],"to":9,"before":0}"#).status == 404
@@ -145,7 +148,7 @@ test "the dashboard needs the password, tracking does not" {
         let shared = std.sync.Shared.new_mutex(move state)
         defer std.sync.Shared.release_mutex(move shared)
         provide { App.Live(front, inbox.share(), shared.share()) } {
-            for path in ["/", "/app.js", "/api/sites", "/api/live/$id"] {
+            for path in ["/", "/api/sites", "/api/live/$id"] {
                 assert http.call(.Get, path, LOCAL).status == 401
                 assert http.call(.Get, path, "Authorization: Basic YWRtaW46d3Jvbmc=\r\n").status == 401
                 assert http.call(.Get, path, "Authorization: Basic YWRtaW46c2VjcmV0\r\n").status == 200
@@ -153,6 +156,53 @@ test "the dashboard needs the password, tracking does not" {
             assert http.call(.Delete, "/api/sites/$id", LOCAL).status == 401
             assert http.call(.Get, "/script.js").status == 200
             assert http.call(.Post, "/api/send", MAC, event(id, "/")).status == 202
+        }
+    }
+}
+
+test "a share link shows one site to anyone, and nothing else" {
+    provide { Fake } {
+        let login = std.hash.blake3(std.enc.base64_str("admin:secret", .Standard))
+        let owner = "Authorization: Basic YWRtaW46c2VjcmV0\r\n"
+        let front = open_front("/data", .Some(login))?
+        let state = open_state("/data")?
+        let id = state.create("Shared one", "")?.id
+        let other = state.create("Private one", "")?.id
+        let inbox = std.sync.Shared.new_mutex(state.inbox())
+        defer std.sync.Shared.release_mutex(move inbox)
+        let shared = std.sync.Shared.new_mutex(move state)
+        defer std.sync.Shared.release_mutex(move shared)
+        provide { App.Live(front, inbox.share(), shared.share()) } {
+            let ask = r#"{"points":[0],"to":4000000000,"before":0}"#
+            assert http.call(.Patch, "/api/sites/$id", "$LOCAL$JSON", r#"{"shared":true}"#).status == 401
+            assert http.call(.Patch, "/api/sites/$id", "$owner$JSON", r#"{"shared":true}"#).status == 204
+            let token = std.sync.Shared.with_mutex(shared, { mut st => st.sites[0].info.share.clone() })
+            assert token.len() == 32
+            // Turning it on again must not break links already handed out.
+            assert http.call(.Patch, "/api/sites/$id", "$owner$JSON", r#"{"shared":true}"#).status == 204
+            assert std.sync.Shared.with_mutex(shared, { mut st => st.sites[0].info.share.clone() }) == token
+
+            for path in ["/share/$token", "/app.js", "/style.css", "/api/share/$token", "/api/share/$token/live"] { assert http.call(.Get, path).status == 200 }
+            assert http.call(.Post, "/api/share/$token/stats", "", ask).status == 200
+            assert body_text(http.call(.Get, "/api/share/$token")) == r#"{"name":"Shared one"}"#
+            // The link opens nothing else, and a site's public id or a wrong or empty link is not a way in.
+            for path in ["/", "/api/sites", "/api/live/$id", "/api/live/$token"] { assert http.call(.Get, path).status == 401 }
+            assert http.call(.Post, "/api/stats/$id", "", ask).status == 401
+            assert http.call(.Delete, "/api/sites/$token").status == 401
+            assert http.call(.Patch, "/api/sites/$token", JSON, r#"{"shared":false}"#).status == 401
+            for wrong in [id.clone(), other.clone(), "0", "00000000000000000000000000000000", token[0..31].clone()] {
+                assert http.call(.Get, "/api/share/$wrong").status == 404
+                assert http.call(.Get, "/api/share/$wrong/live").status == 404
+                assert http.call(.Post, "/api/share/$wrong/stats", "", ask).status == 404
+            }
+
+            // It survives a restart, stops at once when turned off, and a new one is different.
+            let again = open_state("/data")?
+            assert again.find_shared(token) == .Some(0)
+            assert http.call(.Patch, "/api/sites/$id", "$owner$JSON", r#"{"shared":false}"#).status == 204
+            assert http.call(.Post, "/api/share/$token/stats", "", ask).status == 404
+            assert http.call(.Patch, "/api/sites/$id", "$owner$JSON", r#"{"shared":true}"#).status == 204
+            assert http.call(.Get, "/api/share/$token").status == 404
         }
     }
 }
@@ -169,6 +219,7 @@ test "without a password only this computer's own address is answered" {
             assert http.call(.Get, "/api/sites", LOCAL).status == 200
             assert http.call(.Get, "/api/sites", "Host: evil.example\r\n").status == 403
             assert http.call(.Get, "/api/sites", "Host: localhost.evil.example\r\n").status == 403
+            assert http.call(.Get, "/api/share/00000000000000000000000000000000", "Host: evil.example\r\n").status == 403
         }
     }
 }

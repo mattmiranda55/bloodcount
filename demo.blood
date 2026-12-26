@@ -34,6 +34,12 @@ priv fn page_text(n: u64) -> str {
     if n < PAGES.len { PAGES[n].clone() } else if n % 3 == 0 { "/docs/topic-$n" } else { "/blog/post-$n" }
 }
 
+/// One of the few pages that `from` links to. The same page always has the same links, mostly to popular pages.
+priv fn linked(mut d: Dice, from: str, count: u64) -> u64 {
+    let h = std.hash.wymix(std.bytes.load_u64_le(std.hash.blake3(from), 0) ^ d.lean(5), 0xE7037ED1A0B428DB)
+    (h % 1000) * (h / 1000 % 1000) * (h / 1_000_000 % 1000) * count / 1_000_000_000
+}
+
 /// Fills `site` with `events` events over the `days` before `now`, busier in the day and on weekdays.
 pub fn fill(mut site: Site, events: u64, days: u64, now: u32, page_count: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let d = Dice { x: 42 }
@@ -70,8 +76,13 @@ pub fn fill(mut site: Site, events: u64, days: u64, now: u32, page_count: u64) n
             }
             if open.len() < 400 { open.push(fresh); k = open.len() - 1 } else { open[k] = fresh }
         }
-        let special = d.roll(100) < 4
-        if !special || open[k].texts[PAGE].is_empty() { open[k].texts[PAGE] = page_text(d.lean(page_count)) }
+        // A visit starts with a page. After that, most people follow a link and a few do something worth recording.
+        let begun = !open[k].texts[PAGE].is_empty()
+        let special = begun && d.roll(100) < 5
+        if !special {
+            let to = if begun && d.roll(100) < 70 { linked(mut d, open[k].texts[PAGE], page_count) } else { d.lean(page_count) }
+            open[k].texts[PAGE] = page_text(to)
+        }
         open[k].texts[EVENT] = if special { EVENTS[d.lean(4)].clone() } else { "" }
         open[k].ts = (begin + clock / 1_000_000).to_u32()
         site.record(open[k])

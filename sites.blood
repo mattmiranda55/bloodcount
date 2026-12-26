@@ -11,6 +11,8 @@ pub struct SiteInfo {
     /// Goes up each time old events are deleted, because the rest move to a new folder.
     pub version: u64 = 0,
     pub goals: Vec<Goal> = [],
+    /// Anyone who knows this can see the site's numbers. Empty when the site isn't shared.
+    pub share: str = "",
 }
 
 pub struct Site {
@@ -193,6 +195,26 @@ pub fn State.set_goals(mut st: State, at: u64, goals: Vec<Goal>) needs { std.sys
     let next = st.sites[at].info.clone()
     next.goals = goals.clone()
     st.change(at, move next)?
+}
+
+/// Makes a new secret link, or takes away the one there is. Turning sharing on twice keeps the same link.
+pub fn State.set_shared(mut st: State, at: u64, on: bool) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let next = st.sites[at].info.clone()
+    if on == !next.share.is_empty() { return }
+    next.share = if on { random_hex(16)? } else { "" }
+    st.change(at, move next)?
+}
+
+/// The site behind a share link. Compares hashes, so timing says nothing about how close a guess was.
+pub fn State.find_shared(st: State, token: str) -> Option<u64> {
+    if token.len() != 32 { return .None }
+    let given = std.hash.blake3(token)
+    let found: Option<u64> = .None
+    for i in 0..st.sites.len() {
+        let share = st.sites[i].info.share
+        if !share.is_empty() && std.crypto.ct_eq(std.hash.blake3(share), given) { found = .Some(i) }
+    }
+    found
 }
 
 /// Replaces a site's settings, or leaves them as they were if they can't be saved.

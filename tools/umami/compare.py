@@ -4,10 +4,14 @@
 
 Both must hold the same events; see README.md in this folder. For Umami it sends the requests its overview page sends,
 six at a time like a browser. Bloodcount answers its whole page, including the tabs Umami only loads on a click, with
-one request.
+one request, which also has goals, returning visitors and journeys. In Umami those are separate reports, so each is timed
+on its own.
 
 Views and visitors per page must match exactly. Bloodcount counts a visit that sent only custom events, and Umami does
 not, so its visitors, visits and bounces are a little lower. PostgreSQL must use UTC, or Umami's days are shifted.
+A goal, a funnel and returning visitors are checked as well, using the goals that `bloodcount demo` sets up. Umami only
+follows a funnel for a limited time, so it is given longer than the range. It looks at the first events of a visit
+for a journey, repeats included, while Bloodcount skips repeats first, so journeys are timed but not compared.
 Each time is the middle of several runs after two warm-up runs.
 """
 import http.client, json, statistics, sys, threading, time
@@ -55,15 +59,51 @@ def umami_page(start, end):
 def blood_page(start, end, days):
     began = time.perf_counter()
     points = [start + i * 86400 for i in range(days)]
-    a = ask(blood, "POST", f"/api/stats/{site}", {"points": points, "to": end, "before": start - (end - start), "limit": 10})
+    a = ask(blood, "POST", f"/api/stats/{site}", {"points": points, "to": end, "before": start - (end - start), "limit": 10, "journey": 3})
     return (time.perf_counter() - began) * 1000, a
 
 
-def middle(page, *args):
-    for _ in range(2):
+iso = lambda at: time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(at))
+
+
+def umami_report(kind, start, end, extra):
+    span = {"startDate": iso(start) + ".000Z", "endDate": iso(end - 1) + ".999Z"}
+    body = {"websiteId": share["websiteId"], "type": kind, "filters": {}, "parameters": {**span, **extra}}
+    began = time.perf_counter()
+    a = ask(umami, "POST", f"/api/reports/{kind}", body, LOGIN)
+    return (time.perf_counter() - began) * 1000, a
+
+
+def reports(a, start, end, days):
+    """Umami's time for each report, and what it counts next to what Bloodcount does."""
+    found, pairs = [], []
+    for goal, ours in zip(a["goals"], a["insights"]["goals"]):
+        steps = [{"type": "path" if s["by"] == "page" else "event", "value": s["value"]} for s in goal["steps"]]
+        if len(steps) == 1:
+            ms, r = middle(umami_report, "goal", start, end, steps[0], runs=3)
+            theirs = [int(r["num"])]
+        else:
+            ms, r = middle(umami_report, "funnel", start, end, {"window": days * 1440 * 2, "steps": steps}, runs=3)
+            theirs = [int(x["visitors"]) for x in r]
+        found.append((f"goal: {goal['name']}", ms))
+        pairs += [(f"{goal['name']}, step {i + 1}", x, y) for i, (x, y) in enumerate(zip(ours, theirs))]
+    ms, r = middle(umami_report, "retention", start, end, {"timezone": "UTC"}, runs=3)
+    found.append(("returning visitors", ms))
+    theirs = {(x["date"][:10], int(x["day"])): int(x["returnVisitors"]) for x in r}
+    # Umami calls everyone new on their first day in the range, so only a range with all events can match.
+    if a["insights"]["returning"] and a["events"] and days >= 90:
+        for c in a["insights"]["returning"]:
+            pairs += [(f"back after {n + 1} days from {iso(c['at'])[:10]}", x, theirs.get((iso(c["at"])[:10], n + 1), 0)) for n, x in enumerate(c["back"])]
+    ms, r = middle(umami_report, "journey", start, end, {"steps": 3}, runs=3)
+    found.append(("journeys", ms))
+    return found, pairs
+
+
+def middle(page, *args, runs=RUNS):
+    for _ in range(2 if runs == RUNS else 1):
         page(*args)
-    runs = [page(*args) for _ in range(RUNS)]
-    return statistics.median(ms for ms, _ in runs), runs[-1][1]
+    done = [page(*args) for _ in range(runs)]
+    return statistics.median(ms for ms, _ in done), done[-1][1]
 
 
 # Whole days in UTC, ending last midnight, so both cut the days in the same places.
@@ -79,6 +119,9 @@ for days in RANGES:
     pairs = pairs[:1] + [(k, x, daily[i] if i < len(daily) else 0) for i, (k, x, _) in enumerate(pairs[1:])]
     top = {r["name"]: r["visitors"] for r in a["now"]["panels"][0]}
     pairs += [(r["x"], top.get(r["x"], 0), int(r["y"])) for r in b["path"][:10]]
+    found, more = reports(a, end - days * 86400, end, days)
+    pairs += more
+    print("            Umami's reports: " + ", ".join(f"{name} {ms:,.0f} ms" for name, ms in found))
     off = [f"{k}: {x:,} and {y:,}" for k, x, y in pairs if x != y]
-    print(f"            {len(pairs) - len(off)} of {len(pairs)} numbers match" + (". Different: " + "; ".join(off) if off else "") + ". Counted differently: "
+    print(f"            {len(pairs) - len(off)} of {len(pairs)} numbers match" + (". Different: " + "; ".join(off[:12]) if off else "") + ". Counted differently: "
         + ", ".join(f"{k} {t[k]:,} and {int(u[k]):,}" for k in ("visitors", "visits", "bounces")))

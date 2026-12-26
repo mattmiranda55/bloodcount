@@ -13,10 +13,15 @@ const R_STATS: u32 = 8
 const R_HEALTH: u32 = 9
 const R_LIVE: u32 = 10
 const R_CHANGE: u32 = 11
+const R_SHARED_PAGE: u32 = 12
+const R_SHARED: u32 = 13
+const R_SHARED_STATS: u32 = 14
+const R_SHARED_LIVE: u32 = 15
 
 /// Visitor hashes change this often, so nobody can be followed for longer.
 const ROTATE_SECONDS: u64 = 30 * 86_400
 const LIVE_SECONDS: u32 = 300
+const NOT_SHARED: str = "this link no longer works"
 
 @derive(std.Json)
 struct Event { site: str, url: str, referrer: str = "", name: str = "", zone: str = "" }
@@ -28,16 +33,19 @@ struct NewSite { name: str, domain: str = "" }
 struct Choice { by: str, value: str }
 
 @derive(std.Json)
-struct Question { points: Vec<u32>, to: u32, before: u32, limit: u64 = 10, filters: Vec<Choice> = [], clock: Vec<Shift> = [] }
+struct Question { points: Vec<u32>, to: u32, before: u32, limit: u64 = 10, filters: Vec<Choice> = [], clock: Vec<Shift> = [], journey: u64 = 0 }
 
 @derive(std.Json)
-struct Reply { now: Answer, before: Totals, insights: Insights, goals: Vec<Goal>, live: u64, events: u64, micros: u64 }
+struct Reply { now: Answer, before: Totals, insights: Insights, journeys: Journeys, goals: Vec<Goal>, live: u64, events: u64, micros: u64 }
 
 @derive(std.Json)
-struct SiteRow { id: str, name: str, domain: str, events: u64, keep_days: u64, oldest: u32 }
+struct SiteRow { id: str, name: str, domain: str, events: u64, keep_days: u64, oldest: u32, share: str }
 
 @derive(std.Json)
-struct SiteChange { keep_days: Option<u64> = .None, goals: Option<Vec<Goal>> = .None }
+struct SiteChange { keep_days: Option<u64> = .None, goals: Option<Vec<Goal>> = .None, shared: Option<bool> = .None }
+
+@derive(std.Json)
+struct SharedSite { name: str }
 
 @derive(std.Json)
 struct Problem { error: str }
@@ -105,8 +113,7 @@ priv fn dim_named(name: str) -> Option<u64> {
     .None
 }
 
-priv fn stats(st: State, id: str, body: [u8], now: u32) -> http.Response needs { std.sys.Clock, std.tasks.Tasks } {
-    let .Some(at) = st.find(id) else { return problem(404, "no such site") }
+priv fn stats(st: State, at: u64, body: [u8], now: u32) -> http.Response needs { std.sys.Clock, std.tasks.Tasks } {
     let q = std.json.decode_bytes<Question>(body) catch { std.json.Bad { .. } => return problem(400, "not a valid question") }
     if q.points.is_empty() || q.points.len() > 1000 || q.limit > 200 || q.filters.len() > 16 {
         return problem(400, "too many or too few points, rows or filters")
@@ -120,6 +127,7 @@ priv fn stats(st: State, id: str, body: [u8], now: u32) -> http.Response needs {
         let .Some(dim) = dim_named(c.by) else { return problem(400, "unknown filter") }
         filters.push(Filter { dim, value: c.value.clone() })
     }
+    if q.journey > LONGEST_JOURNEY { return problem(400, "a journey has at most $LONGEST_JOURNEY steps") }
     if q.clock.is_empty() { q.clock.push(Shift { at: 0, offset: 0 }) }
     if q.clock.len() > 64 { return problem(400, "too many clock changes") }
     for i in 0..q.clock.len() {
@@ -131,10 +139,11 @@ priv fn stats(st: State, id: str, body: [u8], now: u32) -> http.Response needs {
     let store = st.sites[at].store
     let before = headline(store, q.before, q.points[0], filters.view_of())
     let more = insights(store, q.points[0], q.to, q.clock.view_of(), st.sites[at].info.goals.view_of(), filters.view_of())
+    let paths = if q.journey == 0 { Journeys {} } else { journeys(store, q.points[0], q.to, filters.view_of(), q.journey, q.limit) }
     let answered = answer(store, Ask { points: q.points.clone(), to: q.to, filters, limit: q.limit })
     let here = live(store, live_since(now)).visitors
     let micros = (std.sys.Clock.now() - began) / 1000
-    http.Response.json(200, Reply { now: answered, before, insights: more, goals: st.sites[at].info.goals.clone(), live: here, events: store.len(), micros })
+    http.Response.json(200, Reply { now: answered, before, insights: more, journeys: paths, goals: st.sites[at].info.goals.clone(), live: here, events: store.len(), micros })
 }
 
 const MOST_GOALS: u64 = 20
@@ -156,10 +165,16 @@ priv fn bad_goals(goals: Vec<Goal>) -> Option<str> {
 /// Stops at 0, for a computer that starts up without knowing the date.
 priv fn live_since(now: u32) -> u32 { if now > LIVE_SECONDS { now - LIVE_SECONDS } else { 0 } }
 
+/// What people with a share link may use: the page, its files, and one site's numbers. None of it changes anything.
+priv fn needs_no_login(route: u32) -> bool {
+    route == R_APP || route == R_STYLE || route == R_SHARED_PAGE || route == R_SHARED || route == R_SHARED_STATS || route == R_SHARED_LIVE
+}
+
 /// Lets the request through, or explains why not.
 priv fn refuse(front: Front, req: http.Request) -> Option<http.Response> {
     match front.login {
         .Some(want) => {
+            if needs_no_login(req.route_id) { return .None }
             let sent = req.header("authorization") ?? ""
             let given: [u8; 32] = if sent.starts_with("Basic ") { std.hash.blake3(sent[6..sent.len()]) } else { [0; 32] }
             if std.crypto.ct_eq(given, want) { return .None }
@@ -178,6 +193,8 @@ priv fn refuse(front: Front, req: http.Request) -> Option<http.Response> {
 priv fn file(kind: str, body: str) -> http.Response {
     http.Response.text(200, body.clone()).with_content_type(kind.clone())
         .with_header("Cache-Control", "no-cache")
+        // The address of a shared page is its key, so it is never passed on.
+        .with_header("Referrer-Policy", "no-referrer")
         .with_header("X-Content-Type-Options", "nosniff")
         .with_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'")
 }
@@ -201,6 +218,10 @@ pub layer App.Live(front: Front, move inbox: std.sync.Shared<std.sync.Mutex<Inbo
         b.add_with_plan(.Patch, "/api/sites/{id}", R_CHANGE, .Worker {})?
         b.add_with_plan(.Post, "/api/stats/{id}", R_STATS, .Worker {})?
         b.add_with_plan(.Get, "/api/live/{id}", R_LIVE, .Worker {})?
+        b.add(.Get, "/share/{token}", R_SHARED_PAGE)?
+        b.add_with_plan(.Get, "/api/share/{token}", R_SHARED, .Worker {})?
+        b.add_with_plan(.Post, "/api/share/{token}/stats", R_SHARED_STATS, .Worker {})?
+        b.add_with_plan(.Get, "/api/share/{token}/live", R_SHARED_LIVE, .Worker {})?
     }
 
     fn handle(mut req: http.Request) -> http.Response { route(front, inbox, state, req) }
@@ -220,6 +241,8 @@ priv fn route(front: Front, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, state
     if refuse(front, req) is .Some(no) { return no }
     match req.route_id {
         R_INDEX => file("text/html; charset=utf-8", INDEX_HTML)
+        // Says nothing about whether the link works; the page asks for that itself.
+        R_SHARED_PAGE => file("text/html; charset=utf-8", INDEX_HTML).with_header("X-Robots-Tag", "noindex")
         R_APP => file("text/javascript; charset=utf-8", APP_JS)
         R_STYLE => file("text/css; charset=utf-8", STYLE_CSS)
         _ => std.sync.Shared.with_mutex(state, { mut st =>
@@ -233,7 +256,22 @@ priv fn route(front: Front, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, state
 priv fn respond(mut st: State, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, req: http.Request, now: u32) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let id = req.param(0) ?? ""
     match req.route_id {
-        R_STATS => stats(st, id, req.body_bytes(), now)
+        R_STATS => {
+            let .Some(at) = st.find(id) else { return problem(404, "no such site") }
+            stats(st, at, req.body_bytes(), now)
+        }
+        R_SHARED => {
+            let .Some(at) = st.find_shared(id) else { return problem(404, NOT_SHARED) }
+            http.Response.json(200, SharedSite { name: st.sites[at].info.name.clone() })
+        }
+        R_SHARED_STATS => {
+            let .Some(at) = st.find_shared(id) else { return problem(404, NOT_SHARED) }
+            stats(st, at, req.body_bytes(), now)
+        }
+        R_SHARED_LIVE => {
+            let .Some(at) = st.find_shared(id) else { return problem(404, NOT_SHARED) }
+            http.Response.json(200, live(st.sites[at].store, live_since(now)))
+        }
         R_LIVE => {
             let .Some(at) = st.find(id) else { return problem(404, "no such site") }
             http.Response.json(200, live(st.sites[at].store, live_since(now)))
@@ -244,6 +282,7 @@ priv fn respond(mut st: State, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, re
                 rows.push(SiteRow {
                     id: s.info.id.clone(), name: s.info.name.clone(), domain: s.info.domain.clone(), events: s.store.len(),
                     keep_days: s.info.keep_days, oldest: if s.store.len() == 0 { 0 } else { s.store.ts[0] },
+                    share: s.info.share.clone(),
                 })
             }
             http.Response.json(200, rows)
@@ -265,12 +304,13 @@ priv fn respond(mut st: State, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, re
             if !is_json(req) { return problem(415, "send JSON") }
             let .Some(at) = st.find(id) else { return problem(404, "no such site") }
             let c = std.json.decode_bytes<SiteChange>(req.body_bytes()) catch { std.json.Bad { .. } => return problem(400, "not a valid change") }
-            if c.keep_days.is_none() && c.goals.is_none() { return problem(400, "nothing to change") }
+            if c.keep_days.is_none() && c.goals.is_none() && c.shared.is_none() { return problem(400, "nothing to change") }
             if c.keep_days is .Some(days) && days > MOST_DAYS { return problem(400, "keep at most $MOST_DAYS days, or 0 for everything") }
             if c.goals is .Some(goals) && bad_goals(goals) is .Some(why) { return problem(400, why) }
             try {
                 if c.keep_days is .Some(days) { st.keep(at, days)? }
                 if c.goals is .Some(goals) { st.set_goals(at, goals)? }
+                if c.shared is .Some(on) { st.set_shared(at, on)? }
                 http.Response.empty(204)
             } catch { std.sys.IoError { path, .. } => failed("could not write $path") }
         }

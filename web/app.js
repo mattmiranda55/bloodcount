@@ -2,6 +2,10 @@
 // Page addresses, referrers and event names come from strangers, so text is only ever set with textContent.
 const $ = (id) => document.getElementById(id);
 const DAY = 86400;
+/** Set when this page was opened from a share link, which shows one site and can't change it. */
+const shareKey = (location.pathname.match(/^\/share\/([^/]+)$/) || [])[1];
+const statsPath = () => (shareKey ? `/api/share/${shareKey}/stats` : `/api/stats/${encodeURIComponent(state.site)}`);
+const livePath = () => (shareKey ? `/api/share/${shareKey}/live` : `/api/live/${encodeURIComponent(state.site)}`);
 
 function el(tag, props, ...kids) {
   const node = document.createElement(tag);
@@ -35,7 +39,7 @@ function country(code) {
   try { return regions.of(code); } catch { return code; }
 }
 /** Keeps a decimal for small shares, where it matters. */
-const share = (a, b) => (!b ? "0%" : a && a / b < 0.0995 ? `${Math.max(0.1, Math.round((a / b) * 1000) / 10)}%` : percent(a / b));
+const share = (a, b) => (!a || !b ? "0%" : a / b < 0.001 ? "<0.1%" : a / b < 0.0995 ? `${Math.round((a / b) * 1000) / 10}%` : percent(a / b));
 const plural = (n, one, many) => `${whole.format(n)} ${n === 1 ? one : many}`;
 
 const DIMS = {
@@ -117,7 +121,7 @@ function clock(from, to) {
 }
 
 // ---- state, kept in the address so a view can be bookmarked ----
-const state = { sites: [], site: "", range: "30d", from: "", until: "", filters: [], metric: "visitors", tabs: {}, open: {}, table: false, data: null, span: null };
+const state = { sites: [], site: "", range: "30d", from: "", until: "", filters: [], metric: "visitors", tabs: {}, open: {}, table: false, journey: 3, data: null, span: null };
 
 function readAddress() {
   const p = new URLSearchParams(location.hash.slice(1));
@@ -128,7 +132,7 @@ function readAddress() {
   state.filters = [...p].filter(([k]) => Object.hasOwn(DIMS, k)).map(([by, value]) => ({ by, value }));
 }
 function writeAddress() {
-  const p = new URLSearchParams({ site: state.site, range: state.range });
+  const p = new URLSearchParams(shareKey ? { range: state.range } : { site: state.site, range: state.range });
   if (state.range === "custom") { p.set("from", state.from); p.set("until", state.until); }
   for (const f of state.filters) p.append(f.by, f.value);
   history.replaceState(null, "", `#${p}`);
@@ -153,8 +157,8 @@ async function load(quiet) {
   if (!quiet) $("results").classList.add("waiting");
   const range = span(), { points, to } = range;
   try {
-    const data = await call(`/api/stats/${encodeURIComponent(state.site)}`, sendJson("POST", {
-      points, to, before: Math.max(0, points[0] - (to - points[0])), limit: 50, filters: state.filters, clock: clock(points[0], to),
+    const data = await call(statsPath(), sendJson("POST", {
+      points, to, before: Math.max(0, points[0] - (to - points[0])), limit: 50, filters: state.filters, clock: clock(points[0], to), journey: state.journey,
     }));
     if (mine !== asked) return;
     state.data = data;
@@ -209,7 +213,7 @@ function setDates() {
 
 /** Redraws without losing the reader's place on the keyboard. */
 function draw() {
-  const held = [$("figures"), $("panels"), $("goals"), $("returning")].find((box) => box.contains(document.activeElement));
+  const held = [$("figures"), $("panels"), $("goals"), $("lengths"), $("journeys"), $("returning")].find((box) => box.contains(document.activeElement));
   const place = held ? [...held.querySelectorAll("button")].indexOf(document.activeElement) : -1;
   drawAll();
   if (held) held.querySelectorAll("button")[place]?.focus({ preventScroll: true });
@@ -239,6 +243,7 @@ function drawAll() {
   drawTrend(now.points);
   $("panels").replaceChildren(...PANELS.map((dims) => panel(dims, now.panels)), hoursPanel());
   drawGoals();
+  drawJourneys();
   drawReturning();
   $("foot").textContent = `${plural(events, "event", "events")} stored. This page’s numbers took ${(micros / 1000).toFixed(micros < 10000 ? 1 : 0)} ms to work out.`;
 }
@@ -314,7 +319,7 @@ function drawGoals() {
   $("goals").replaceChildren(...goals.map((g, i) => {
     const counts = insights.goals[i], done = counts[counts.length - 1];
     return el("section", { className: "panel", ariaLabel: g.name },
-      el("div", { className: "head" }, el("h3", {}, g.name), el("button", { type: "button", className: "quiet", ariaLabel: `Edit ${g.name}`, onclick: () => openGoal(i) }, "Edit")),
+      el("div", { className: "head" }, el("h3", {}, g.name), shareKey ? "" : el("button", { type: "button", className: "quiet", ariaLabel: `Edit ${g.name}`, onclick: () => openGoal(i) }, "Edit")),
       el("p", { className: "was" }, `${share(done, all)} of visitors did this`),
       el("div", { className: "cols" }, el("span"), el("span", {}, "Visitors"), el("span", {}, "Kept")),
       ...[{ text: "All visitors", n: all }, ...g.steps.map((s, k) => ({ text: stepText(s), n: counts[k], of: k ? counts[k - 1] : all }))].map((r) => {
@@ -324,7 +329,31 @@ function drawGoals() {
           el("span", { className: "n" }, count(r.n)), el("span", { className: "n" }, r.of === undefined ? "" : share(r.n, r.of)));
       }));
   }));
+  $("goals-box").hidden = Boolean(shareKey) && !goals.length;
   if (!goals.length) $("goals").append(el("p", { className: "none" }, "Pick a page or event that matters, like a signup, and see how many visitors get there. Add steps to see where they drop off."));
+}
+
+function drawJourneys() {
+  const { visits, paths } = state.data.journeys, all = state.data.now.totals.visits;
+  $("lengths").replaceChildren(...[2, 3, 4, 5].map((n) =>
+    el("button", { type: "button", ariaPressed: String(n === state.journey), onclick: () => { state.journey = n; load(); } }, `${n} steps`)));
+  if (!paths.length) {
+    $("journeys").replaceChildren(el("p", { className: "none" }, all ? "No visit in this range was that long." : "Nothing in this range."));
+    return;
+  }
+  const asked = paths[0].steps.length;
+  const shown = state.open.journeys ? paths : paths.slice(0, 8);
+  $("journeys").replaceChildren(
+    el("p", { className: "was" }, `The most common ways to start a visit. ${share(visits, all)} of visits had ${asked} steps or more. A step is a page or an event, and reloads don’t count.`),
+    el("div", { className: "cols" }, el("span"), el("span", {}, "Visits"), el("span", {}, "Of all")),
+    ...shown.map((p) => {
+      const bar = el("i");
+      bar.style.width = `${(p.visits / paths[0].visits) * 100}%`;
+      return el("div", { className: "item path" },
+        el("span", { className: "name" }, bar, el("span", {}, p.steps.map((s) => (s.by === "event" ? `Event: ${s.value}` : s.value)).join(" → "))),
+        el("span", { className: "n" }, count(p.visits)), el("span", { className: "n" }, share(p.visits, all)));
+    }));
+  if (paths.length > 8) $("journeys").append(el("button", { type: "button", className: "more", onclick: () => { state.open.journeys = !state.open.journeys; draw(); } }, state.open.journeys ? "Show fewer" : `Show ${paths.length === 50 ? "top 50" : `all ${paths.length}`}`));
 }
 
 const BACK = [1, 2, 3, 4, 5, 6, 7, 14, 21, 28];
@@ -481,7 +510,40 @@ function openSetup() {
   $("keep-error").hidden = true;
   if (![...$("keep").options].some((o) => +o.value === site.keep_days)) $("keep").append(el("option", { value: site.keep_days }, `${site.keep_days} days`));
   $("keep").value = site.keep_days;
+  drawShare();
   $("setup").showModal();
+}
+function drawShare() {
+  const { share: key } = state.sites.find((s) => s.id === state.site);
+  $("share-on").hidden = Boolean(key);
+  $("share-made").hidden = !key;
+  $("share-url").value = key ? `${location.origin}/share/${key}` : "";
+  $("share-copy").textContent = "Copy";
+  $("share-local").hidden = !key || !["localhost", "127.0.0.1"].includes(location.hostname);
+  $("share-error").hidden = true;
+}
+async function setShared(shared) {
+  try {
+    await call(`/api/sites/${encodeURIComponent(state.site)}`, sendJson("PATCH", { shared }));
+    state.sites = await call("/api/sites");
+    drawShare();
+    $(shared ? "share-copy" : "share-on").focus();
+  } catch (err) {
+    $("share-error").textContent = `Couldn’t change that: ${err.message}.`;
+    $("share-error").hidden = false;
+  }
+}
+async function startShared() {
+  const site = await call(`/api/share/${shareKey}`).catch(complain);
+  if (!site) { $("error").append(" Ask whoever sent it for a new one."); return; }
+  state.site = "shared";
+  document.title = `${site.name} · Bloodcount`;
+  $("shared-name").textContent = site.name;
+  $("shared-name").hidden = $("report").hidden = false;
+  $("add-goal").hidden = true;
+  writeAddress();
+  drawControls();
+  await load();
 }
 
 // ---- goals ----
@@ -537,6 +599,7 @@ $("goal-form").onsubmit = (e) => {
 $("delete-goal").onclick = () => saveGoals(state.data.goals.filter((_, i) => i !== editing));
 
 async function start(prefer) {
+  if (shareKey) return startShared();
   state.sites = await call("/api/sites");
   const wanted = prefer || state.site;
   state.site = (state.sites.find((s) => s.id === wanted) || state.sites[0] || { id: "" }).id;
@@ -557,6 +620,12 @@ $("close-setup").onclick = () => $("setup").close();
 $("copy").onclick = async () => {
   try { await navigator.clipboard.writeText($("snippet").textContent); $("copy").textContent = "Copied"; }
   catch { getSelection().selectAllChildren($("snippet")); $("copy").textContent = "Selected, press copy"; }
+};
+$("share-on").onclick = () => setShared(true);
+$("share-off").onclick = () => { if (confirm("Stop sharing? The link stops working for everyone who has it.")) setShared(false); };
+$("share-copy").onclick = async () => {
+  try { await navigator.clipboard.writeText($("share-url").value); $("share-copy").textContent = "Copied"; }
+  catch { $("share-url").select(); $("share-copy").textContent = "Selected, press copy"; }
 };
 $("keep").onchange = async () => {
   const site = state.sites.find((s) => s.id === state.site), days = +$("keep").value;
@@ -580,7 +649,7 @@ $("dates").onchange = setDates;
 $("dates").onsubmit = (e) => { e.preventDefault(); setDates(); };
 async function drawHere() {
   try {
-    const { visitors, pages } = await call(`/api/live/${encodeURIComponent(state.site)}`);
+    const { visitors, pages } = await call(livePath());
     $("here-list").replaceChildren(...(visitors ? [el("table", {}, el("tbody", {}, ...pages.slice(0, 50).map((p) =>
       el("tr", {}, el("td", {}, p.name), el("td", {}, whole.format(p.count))))))] : [el("p", { className: "none" }, "Nobody right now.")]));
   } catch (err) { $("here-list").textContent = `Couldn’t load this: ${err.message}.`; }
