@@ -26,9 +26,13 @@ test "a page view travels from the script to the dashboard" {
         defer std.sync.Shared.release_mutex(move inbox)
         let desk = std.sync.Shared.new_mutex(Desk {})
         defer std.sync.Shared.release_mutex(move desk)
+        let turns = std.sync.Shared.new(Turns.new())
+        defer std.sync.Shared.release(move turns)
+        let readings = std.sync.Shared.new_mutex(Readings.new())
+        defer std.sync.Shared.release_mutex_with(move readings) { move r => r.close() }
         let shared = std.sync.Shared.new_mutex(move state)
         defer std.sync.Shared.release_mutex(move shared)
-        provide { App.Live(front, inbox.share(), desk.share(), shared.share()) } {
+        provide { App.Live(front, inbox.share(), desk.share(), turns.share(), readings, shared.share()) } {
             let made = http.call(.Post, "/api/sites", "$LOCAL$JSON", r#"{"name":"Mine","domain":"example.com"}"#)
             assert made.status == 201
             let info = std.json.decode<SiteInfo>(body_text(made))?
@@ -41,6 +45,7 @@ test "a page view travels from the script to the dashboard" {
             assert http.call(.Post, "/api/send", MAC, "{nope").status == 400
 
             let got = std.sync.Shared.with_mutex(shared, { mut st =>
+                st.come_home(desk, readings)
                 st.absorb(inbox)
                 let cols = st.sites[0].read()?
                 defer cols.close()
@@ -60,7 +65,10 @@ test "a page view travels from the script to the dashboard" {
             let walked = http.call(.Post, "/api/stats/${info.id}", LOCAL, r#"{"points":[0],"to":4000000000,"before":0,"journey":1}"#)
             assert body_text(walked).contains(r#""paths":[{"steps":[{"by":"page","value":"/pricing"}],"visits":1}]"#)
             assert body_text(asked).contains("\"views\":1")
-            assert std.sync.Shared.with_mutex(shared, { mut st => st.save_all() }).is_empty()
+            assert std.sync.Shared.with_mutex(shared, { mut st =>
+                st.come_home(desk, readings)
+                st.save_all()
+            }).is_empty()
         }
         let again = open_state("/data")?
         assert again.sites.len() == 1 && again.sites[0].store.len() == 1
@@ -78,9 +86,13 @@ test "events are accepted while a query or a clean-up is busy with the sites" {
         defer std.sync.Shared.release_mutex(move inbox)
         let desk = std.sync.Shared.new_mutex(Desk {})
         defer std.sync.Shared.release_mutex(move desk)
+        let turns = std.sync.Shared.new(Turns.new())
+        defer std.sync.Shared.release(move turns)
+        let readings = std.sync.Shared.new_mutex(Readings.new())
+        defer std.sync.Shared.release_mutex_with(move readings) { move r => r.close() }
         let shared = std.sync.Shared.new_mutex(move state)
         defer std.sync.Shared.release_mutex(move shared)
-        provide { App.Live(front, inbox.share(), desk.share(), shared.share()) } {
+        provide { App.Live(front, inbox.share(), desk.share(), turns.share(), readings, shared.share()) } {
             // Holding the state's lock here would hang this test if receiving an event needed it.
             std.sync.Shared.with_mutex(shared, { mut _st =>
                 for n in 0..20 { assert http.call(.Post, "/api/send", MAC, event(if n < 15 { id } else { gone }, "/p$n")).status == 202 }
@@ -92,6 +104,7 @@ test "events are accepted while a query or a clean-up is busy with the sites" {
             assert body_text(http.call(.Get, "/api/live/$id", LOCAL)).contains("\"visitors\":1")
             std.sync.Shared.with_mutex(shared, { mut st =>
                 assert st.sites.len() == 1
+                st.come_home(desk, readings)
                 let cols = st.sites[0].read()?
                 defer cols.close()
                 let s = st.sites[0].store
@@ -118,9 +131,13 @@ test "bad questions are refused, never a crash" {
         defer std.sync.Shared.release_mutex(move inbox)
         let desk = std.sync.Shared.new_mutex(Desk {})
         defer std.sync.Shared.release_mutex(move desk)
+        let turns = std.sync.Shared.new(Turns.new())
+        defer std.sync.Shared.release(move turns)
+        let readings = std.sync.Shared.new_mutex(Readings.new())
+        defer std.sync.Shared.release_mutex_with(move readings) { move r => r.close() }
         let shared = std.sync.Shared.new_mutex(move state)
         defer std.sync.Shared.release_mutex(move shared)
-        provide { App.Live(front, inbox.share(), desk.share(), shared.share()) } {
+        provide { App.Live(front, inbox.share(), desk.share(), turns.share(), readings, shared.share()) } {
             for q in [
                 "", "{}", "[]", r#"{"points":[],"to":5,"before":0}"#, r#"{"points":[5,5],"to":9,"before":0}"#,
                 r#"{"points":[5],"to":4,"before":0}"#, r#"{"points":[5],"to":9,"before":6}"#, r#"{"points":[-1],"to":9,"before":0}"#,
@@ -158,9 +175,13 @@ test "the dashboard needs the password, tracking does not" {
         defer std.sync.Shared.release_mutex(move inbox)
         let desk = std.sync.Shared.new_mutex(Desk {})
         defer std.sync.Shared.release_mutex(move desk)
+        let turns = std.sync.Shared.new(Turns.new())
+        defer std.sync.Shared.release(move turns)
+        let readings = std.sync.Shared.new_mutex(Readings.new())
+        defer std.sync.Shared.release_mutex_with(move readings) { move r => r.close() }
         let shared = std.sync.Shared.new_mutex(move state)
         defer std.sync.Shared.release_mutex(move shared)
-        provide { App.Live(front, inbox.share(), desk.share(), shared.share()) } {
+        provide { App.Live(front, inbox.share(), desk.share(), turns.share(), readings, shared.share()) } {
             for path in ["/", "/api/sites", "/api/live/$id"] {
                 assert http.call(.Get, path, LOCAL).status == 401
                 assert http.call(.Get, path, "Authorization: Basic YWRtaW46d3Jvbmc=\r\n").status == 401
@@ -185,9 +206,13 @@ test "a share link shows one site to anyone, and nothing else" {
         defer std.sync.Shared.release_mutex(move inbox)
         let desk = std.sync.Shared.new_mutex(Desk {})
         defer std.sync.Shared.release_mutex(move desk)
+        let turns = std.sync.Shared.new(Turns.new())
+        defer std.sync.Shared.release(move turns)
+        let readings = std.sync.Shared.new_mutex(Readings.new())
+        defer std.sync.Shared.release_mutex_with(move readings) { move r => r.close() }
         let shared = std.sync.Shared.new_mutex(move state)
         defer std.sync.Shared.release_mutex(move shared)
-        provide { App.Live(front, inbox.share(), desk.share(), shared.share()) } {
+        provide { App.Live(front, inbox.share(), desk.share(), turns.share(), readings, shared.share()) } {
             let ask = r#"{"points":[0],"to":4000000000,"before":0}"#
             assert http.call(.Patch, "/api/sites/$id", "$LOCAL$JSON", r#"{"shared":true}"#).status == 401
             assert http.call(.Patch, "/api/sites/$id", "$owner$JSON", r#"{"shared":true}"#).status == 204
@@ -234,9 +259,13 @@ test "share links can't take more than their part of the server's time" {
         defer std.sync.Shared.release_mutex(move inbox)
         let desk = std.sync.Shared.new_mutex(Desk {})
         defer std.sync.Shared.release_mutex(move desk)
+        let turns = std.sync.Shared.new(Turns.new())
+        defer std.sync.Shared.release(move turns)
+        let readings = std.sync.Shared.new_mutex(Readings.new())
+        defer std.sync.Shared.release_mutex_with(move readings) { move r => r.close() }
         let shared = std.sync.Shared.new_mutex(move state)
         defer std.sync.Shared.release_mutex(move shared)
-        provide { App.Live(front, inbox.share(), desk.share(), shared.share()) } {
+        provide { App.Live(front, inbox.share(), desk.share(), turns.share(), readings, shared.share()) } {
             let ask = r#"{"points":[0],"to":4000000000,"before":0}"#
             // Questions that take no time are never refused, however many there are.
             for _ in 0..500 { assert http.call(.Post, "/api/share/$one/stats", LOCAL, ask).status == 200 }
@@ -302,9 +331,13 @@ test "without a password only this computer's own address is answered" {
         defer std.sync.Shared.release_mutex(move inbox)
         let desk = std.sync.Shared.new_mutex(Desk {})
         defer std.sync.Shared.release_mutex(move desk)
+        let turns = std.sync.Shared.new(Turns.new())
+        defer std.sync.Shared.release(move turns)
+        let readings = std.sync.Shared.new_mutex(Readings.new())
+        defer std.sync.Shared.release_mutex_with(move readings) { move r => r.close() }
         let shared = std.sync.Shared.new_mutex(move state)
         defer std.sync.Shared.release_mutex(move shared)
-        provide { App.Live(front, inbox.share(), desk.share(), shared.share()) } {
+        provide { App.Live(front, inbox.share(), desk.share(), turns.share(), readings, shared.share()) } {
             assert http.call(.Get, "/api/sites", LOCAL).status == 200
             assert http.call(.Get, "/api/sites", "Host: evil.example\r\n").status == 403
             assert http.call(.Get, "/api/sites", "Host: localhost.evil.example\r\n").status == 403
@@ -331,17 +364,23 @@ test "answers are the same whether events were saved before, during or after a q
         defer std.sync.Shared.release_mutex(move inbox)
         let desk = std.sync.Shared.new_mutex(Desk {})
         defer std.sync.Shared.release_mutex(move desk)
+        let turns = std.sync.Shared.new(Turns.new())
+        defer std.sync.Shared.release(move turns)
+        let readings = std.sync.Shared.new_mutex(Readings.new())
+        defer std.sync.Shared.release_mutex_with(move readings) { move r => r.close() }
         let shared = std.sync.Shared.new_mutex(move state)
         defer std.sync.Shared.release_mutex(move shared)
-        provide { App.Live(front, inbox.share(), desk.share(), shared.share()) } {
+        provide { App.Live(front, inbox.share(), desk.share(), turns.share(), readings, shared.share()) } {
             for n in 0..30 {
                 assert http.call(.Post, "/api/send", MAC, event(id, "/p")).status == 202
                 std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.come_home(desk, readings)
                     if n % 3 == 0 { st.absorb(inbox) }
                     st.lend(desk)
                     if n % 3 != 1 { save_late(desk, inbox) }
                     let _ = st.take_back(desk)
                     if n % 7 == 0 {
+                        st.come_home(desk, readings)
                         st.absorb(inbox)
                         let _ = st.save_all()
                     }
@@ -349,8 +388,89 @@ test "answers are the same whether events were saved before, during or after a q
                 let told = http.call(.Post, "/api/stats/$id", LOCAL, r#"{"points":[0],"to":4000000000,"before":0}"#)
                 assert body_text(told).contains("\"views\":${n + 1},")
             }
-            std.sync.Shared.with_mutex(shared, { mut st => let _ = st.save_all() })
+            std.sync.Shared.with_mutex(shared, { mut st =>
+                st.come_home(desk, readings)
+                let _ = st.save_all()
+            })
         }
         assert open_state("/data")?.sites[0].store.len() == 30
     }
+}
+
+test "a long question holds up neither other questions nor saving, and later ones see what arrived" {
+    provide { Fake } {
+        let front = open_front("/data", .None)?
+        let state = open_state("/data")?
+        let id = state.create("Mine", "")?.id
+        let other = state.create("Other", "")?.id
+        let inbox = std.sync.Shared.new_mutex(state.inbox())
+        defer std.sync.Shared.release_mutex(move inbox)
+        let desk = std.sync.Shared.new_mutex(Desk {})
+        defer std.sync.Shared.release_mutex(move desk)
+        let turns = std.sync.Shared.new(Turns.new())
+        defer std.sync.Shared.release(move turns)
+        let readings = std.sync.Shared.new_mutex(Readings.new())
+        defer std.sync.Shared.release_mutex_with(move readings) { move r => r.close() }
+        let shared = std.sync.Shared.new_mutex(move state)
+        defer std.sync.Shared.release_mutex(move shared)
+        provide { App.Live(front, inbox.share(), desk.share(), turns.share(), readings, shared.share()) } {
+            let ask = r#"{"points":[0],"to":4000000000,"before":0}"#
+            for n in 0..5 { assert http.call(.Post, "/api/send", MAC, event(id, "/p$n")).status == 202 }
+            assert http.call(.Post, "/api/send", MAC, event(other, "/")).status == 202
+            assert body_text(http.call(.Post, "/api/stats/$id", LOCAL, ask)).contains("\"views\":5,")
+
+            // A question that is still going on. Everything below would hang if it had to wait for this.
+            std.sync.Shared.with(turns, { t => t.sit() })
+            let long = std.sync.Shared.with_mutex(shared, { mut st => st.look(id, desk, readings, inbox, 0)? })
+            for n in 5..9 {
+                assert http.call(.Post, "/api/send", MAC, event(id, "/new$n")).status == 202
+                save_late(desk, inbox)
+            }
+            for _ in 0..3 {
+                assert body_text(http.call(.Post, "/api/stats/$id", LOCAL, ask)).contains("\"views\":5,")
+                assert body_text(http.call(.Post, "/api/stats/$other", LOCAL, ask)).contains("\"views\":1,")
+                assert http.call(.Get, "/api/live/$other", LOCAL).status == 200
+                assert body_text(http.call(.Get, "/api/sites", LOCAL)).contains("\"events\":5,")
+            }
+            // Nothing may change the sites yet.
+            assert !std.sync.Shared.with(turns, { t => t.try_alone() })
+            assert long.cols.all.events == 5
+            assert std.sync.Shared.with(long.store, { s => s.len() }) == 5
+            long.close()
+            std.sync.Shared.with(turns, { t => t.stand() })
+
+            assert body_text(http.call(.Post, "/api/stats/$id", LOCAL, ask)).contains("\"views\":9,")
+            assert http.call(.Delete, "/api/sites/$other", LOCAL).status == 204
+            assert http.call(.Post, "/api/stats/$other", LOCAL, ask).status == 404
+            std.sync.Shared.with_mutex(shared, { mut st =>
+                st.come_home(desk, readings)
+                assert st.save_all().is_empty()
+            })
+        }
+        assert open_state("/data")?.sites[0].store.len() == 9
+    }
+}
+
+test "what questions see goes out of date only for a while" {
+    let st = State { dir: "", sites: [], seed: 0, used_memory: false, reported: [] }
+    assert !st.stale(10 * STALE_NS)
+    st.lent_at = .Some(5)
+    assert !st.stale(5) && !st.stale(0) && !st.stale(STALE_NS)
+    assert st.stale(STALE_NS + 6)
+}
+
+test "a busy link gets one question at a time" {
+    let s: u64 = 1_000_000_000
+    let a = Allowance {}
+    a.start()
+    a.start()
+    assert a.wait(0) == 0
+    a.spend(0, s)
+    a.spend(0, s)
+    // Two of the three seconds are used, so the next is fine only while no other is running.
+    assert a.wait(s) == 0
+    a.start()
+    assert a.wait(s) > 0
+    a.spend(s, s)
+    assert a.wait(s) == 0
 }

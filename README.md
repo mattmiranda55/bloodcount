@@ -60,6 +60,8 @@ one is used that hard, everyone looking at a shared page has to wait for their n
   after every disk write and check that no saved event is lost or counted twice.
 - **Old events:** each site can keep everything or only the last 30 days to 2 years. Deleting old events also happens
   in a way that a power cut can't leave half done.
+- **Side by side:** up to four questions are answered at once, so a quick look at today doesn't wait for someone's 90
+  days. While others are running, an answer can miss the last few seconds of events. Each needs its own memory.
 - **No waiting:** events are received on their own thread. With 50 million events stored and the dashboard asked for
   over and over, 99% of new events were still accepted within about 7 ms.
 
@@ -89,6 +91,9 @@ events, and 60 ms for one whose steps match most page views.
 It received about 175,000 events a second from 64 connections on the same machine, with none lost; a real network will be
 slower. On Linux with 4 cores and 10 million events, 32 connections asking a share link for 90 days over and over left the
 owner's own 90-day dashboard at about 0.5 s, and 1 s at worst, close to its usual time. Without the limit it took 14 s.
+
+On the same Linux computer, a question about one day took 17 ms while a 90-day one was always running, and 19 ms with
+three of them. When questions waited for each other that was 349 and 691 ms. Three at once used 245 MB instead of 101 MB.
 
 On a real Vue site the script made no measurable difference to page load, even when the analytics server took
 400 ms to answer.

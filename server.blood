@@ -112,40 +112,47 @@ priv fn dim_named(name: str) -> Option<u64> {
     .None
 }
 
-priv fn stats(mut st: State, at: u64, body: [u8], now: u32) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
-    let q = std.json.decode_bytes<Question>(body) catch { std.json.Bad { .. } => return problem(400, "not a valid question") }
+/// What to work out about a site: everything on the dashboard, or just who is there now.
+struct Wants { question: Option<Question> = .None, filters: Vec<Filter> = [] }
+
+struct Unclear { why: str }
+
+priv fn read_question(body: [u8]) -> Wants fails { Unclear } {
+    let q = std.json.decode_bytes<Question>(body) catch { std.json.Bad { .. } => fail Unclear { why: "not a valid question" } }
     if q.points.is_empty() || q.points.len() > 1000 || q.limit > 200 || q.filters.len() > 16 {
-        return problem(400, "too many or too few points, rows or filters")
+        fail Unclear { why: "too many or too few points, rows or filters" }
     }
     for i in 1..q.points.len() {
-        if q.points[i] <= q.points[i - 1] { return problem(400, "points must be in time order") }
+        if q.points[i] <= q.points[i - 1] { fail Unclear { why: "points must be in time order" } }
     }
-    if q.to < q.points[q.points.len() - 1] || q.before > q.points[0] { return problem(400, "the range is back to front") }
+    if q.to < q.points[q.points.len() - 1] || q.before > q.points[0] { fail Unclear { why: "the range is back to front" } }
     let filters: Vec<Filter> = []
     for c in q.filters {
-        let .Some(dim) = dim_named(c.by) else { return problem(400, "unknown filter") }
+        let .Some(dim) = dim_named(c.by) else { fail Unclear { why: "unknown filter" } }
         filters.push(Filter { dim, value: c.value.clone() })
     }
-    if q.journey > LONGEST_JOURNEY { return problem(400, "a journey has at most $LONGEST_JOURNEY steps") }
+    if q.journey > LONGEST_JOURNEY { fail Unclear { why: "a journey has at most $LONGEST_JOURNEY steps" } }
     if q.clock.is_empty() { q.clock.push(Shift { at: 0, offset: 0 }) }
-    if q.clock.len() > 64 { return problem(400, "too many clock changes") }
+    if q.clock.len() > 64 { fail Unclear { why: "too many clock changes" } }
     for i in 0..q.clock.len() {
         if q.clock[i].offset < -86_400 || q.clock[i].offset > 86_400 || (i > 0 && q.clock[i].at <= q.clock[i - 1].at) {
-            return problem(400, "not a valid clock")
+            fail Unclear { why: "not a valid clock" }
         }
     }
+    Wants { question: .Some(q), filters }
+}
+
+priv fn stats(store: Store, cols: Cols, goals: Vec<Goal>, q: Question, filters: [Filter], now: u32) -> http.Response needs { std.sys.Clock, std.tasks.Tasks } {
     let began = std.sys.Clock.now()
-    st.used_memory = true
-    let cols = st.sites[at].read() catch { std.sys.IoError { path, .. } => return failed("could not read $path") }
-    let store = st.sites[at].store
-    let before = headline(store, cols, q.before, q.points[0], filters.view_of())
-    let more = insights(store, cols, q.points[0], q.to, q.clock.view_of(), st.sites[at].info.goals.view_of(), filters.view_of())
-    let paths = if q.journey == 0 { Journeys {} } else { journeys(store, cols, q.points[0], q.to, filters.view_of(), q.journey, q.limit) }
-    let answered = answer(store, cols, Ask { points: q.points.clone(), to: q.to, filters, limit: q.limit })
+    let before = headline(store, cols, q.before, q.points[0], filters)
+    let more = insights(store, cols, q.points[0], q.to, q.clock.view_of(), goals.view_of(), filters)
+    let paths = if q.journey == 0 { Journeys {} } else { journeys(store, cols, q.points[0], q.to, filters, q.journey, q.limit) }
+    let kept: Vec<Filter> = []
+    for f in filters { kept.push(Filter { dim: f.dim, value: f.value.clone() }) }
+    let answered = answer(store, cols, Ask { points: q.points.clone(), to: q.to, filters: kept, limit: q.limit })
     let here = live(store, cols, live_since(now)).visitors
-    cols.close()
     let micros = (std.sys.Clock.now() - began) / 1000
-    http.Response.json(200, Reply { now: answered, before, insights: more, journeys: paths, goals: st.sites[at].info.goals.clone(), live: here, events: store.len(), micros })
+    http.Response.json(200, Reply { now: answered, before, insights: more, journeys: paths, goals: goals.clone(), live: here, events: store.len(), micros })
 }
 
 const MOST_GOALS: u64 = 20
@@ -162,13 +169,6 @@ priv fn bad_goals(goals: Vec<Goal>) -> Option<str> {
         }
     }
     .None
-}
-
-priv fn live_now(mut st: State, at: u64, now: u32) -> http.Response needs { std.sys.Fs, std.sys.Stdio } {
-    let cols = st.sites[at].read() catch { std.sys.IoError { path, .. } => return failed("could not read $path") }
-    let who = live(st.sites[at].store, cols, live_since(now))
-    cols.close()
-    http.Response.json(200, who)
 }
 
 /// Stops at 0, for a computer that starts up without knowing the date.
@@ -213,7 +213,7 @@ priv fn is_json(req: http.Request) -> bool { (req.header("content-type") ?? "").
 
 /// Events and files are answered at once by the thread that owns the connections. Everything that reads or changes a
 /// site is slow enough to go to a worker, so it can't hold up incoming events.
-pub layer App.Live(front: Front, move inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, move desk: std.sync.Shared<std.sync.Mutex<Desk>>, move state: std.sync.Shared<std.sync.Mutex<State>>): http.App needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+pub layer App.Live(front: Front, move inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, move desk: std.sync.Shared<std.sync.Mutex<Desk>>, move turns: std.sync.Shared<Turns>, readings: std.sync.Shared<std.sync.Mutex<Readings>>, move state: std.sync.Shared<std.sync.Mutex<State>>): http.App needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", R_INDEX)?
         b.add(.Get, "/app.js", R_APP)?
@@ -233,15 +233,15 @@ pub layer App.Live(front: Front, move inbox: std.sync.Shared<std.sync.Mutex<Inbo
         b.add_with_plan(.Get, "/api/share/{token}/live", R_SHARED_LIVE, .Worker {})?
     }
 
-    fn handle(mut req: http.Request) -> http.Response { route(front, inbox, desk, state, req) }
+    fn handle(mut req: http.Request) -> http.Response { route(front, inbox, desk, turns, readings, state, req) }
 }
 
 /// Answers the routes marked `.Worker` above, on another thread.
-pub layer Backroom(front: Front, move inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, move desk: std.sync.Shared<std.sync.Mutex<Desk>>, move state: std.sync.Shared<std.sync.Mutex<State>>): http.WorkerHandler needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
-    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(route(front, inbox, desk, state, req)) }
+pub layer Backroom(front: Front, move inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, move desk: std.sync.Shared<std.sync.Mutex<Desk>>, move turns: std.sync.Shared<Turns>, readings: std.sync.Shared<std.sync.Mutex<Readings>>, move state: std.sync.Shared<std.sync.Mutex<State>>): http.WorkerHandler needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(route(front, inbox, desk, turns, readings, state, req)) }
 }
 
-priv fn route(front: Front, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+priv fn route(front: Front, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, turns: std.sync.Shared<Turns>, readings: std.sync.Shared<std.sync.Mutex<Readings>>, state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     if http.unmatched_response(req) is .Some(a) { return a }
     let now = seconds_now()
     if req.route_id == R_SEND { return receive(front, inbox, req, now).with_header("Access-Control-Allow-Origin", "*") }
@@ -254,66 +254,112 @@ priv fn route(front: Front, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, desk:
         R_SHARED_PAGE => file("text/html; charset=utf-8", INDEX_HTML).with_header("X-Robots-Tag", "noindex")
         R_APP => file("text/javascript; charset=utf-8", APP_JS)
         R_STYLE => file("text/css; charset=utf-8", STYLE_CSS)
-        _ => std.sync.Shared.with_mutex(state, { mut st =>
-            // So that answers include events from a moment ago.
-            st.absorb(inbox)
-            if !is_question(req.route_id) { return respond(mut st, inbox, req, now) }
-            // These can take a while, and events that arrive meanwhile must still be saved.
-            st.lend(desk)
-            let told = respond(mut st, inbox, req, now)
-            let _ = st.take_back(desk)
-            told
+        R_STATS => ask(inbox, desk, turns, readings, state, req, now)
+        R_LIVE => ask(inbox, desk, turns, readings, state, req, now)
+        R_SHARED_STATS => ask(inbox, desk, turns, readings, state, req, now)
+        R_SHARED_LIVE => ask(inbox, desk, turns, readings, state, req, now)
+        // These look at the sites only for a moment, so they needn't wait for questions.
+        R_SITES => std.sync.Shared.with_mutex(state, { mut st =>
+            if st.lent_at.is_none() { st.absorb(inbox) }
+            list_sites(st)
         })
+        R_SHARED => std.sync.Shared.with_mutex(state, { mut st =>
+            let .Some(at) = st.find_shared(req.param(0) ?? "") else { return problem(404, NOT_SHARED) }
+            http.Response.json(200, SharedSite { name: st.sites[at].info.name.clone() })
+        })
+        // The rest change the sites.
+        _ => {
+            std.sync.Shared.with(turns, { t => t.alone() })
+            defer std.sync.Shared.with(turns, { t => t.leave_alone() })
+            std.sync.Shared.with_mutex(state, { mut st =>
+                st.come_home(desk, readings)
+                st.absorb(inbox)
+                respond(mut st, inbox, req, now)
+            })
+        }
     }
 }
 
-/// Requests that only read events. The rest may change the sites, so they need the logs at home.
-priv fn is_question(route: u32) -> bool { route == R_STATS || route == R_LIVE || route == R_SHARED_STATS || route == R_SHARED_LIVE }
+/// Makes sure a question sees recent events. If no other is running they are all added, and otherwise only once what
+/// those see is out of date.
+priv fn freshen(inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, turns: std.sync.Shared<Turns>, readings: std.sync.Shared<std.sync.Mutex<Readings>>, state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Clock } {
+    let waited = !std.sync.Shared.with(turns, { t => t.try_alone() })
+    if waited {
+        if !std.sync.Shared.with_mutex(state, { mut st => st.stale(std.sys.Clock.now()) }) { return }
+        std.sync.Shared.with(turns, { t => t.alone() })
+    }
+    defer std.sync.Shared.with(turns, { t => t.leave_alone() })
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let now = std.sys.Clock.now()
+        // Someone else may have done it during the wait.
+        if waited && !st.stale(now) { return }
+        st.come_home(desk, readings)
+        st.lend_fresh(desk, inbox, now)
+    })
+}
+
+/// Answers a question about one site, side by side with any others.
+priv fn ask(inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, turns: std.sync.Shared<Turns>, readings: std.sync.Shared<std.sync.Mutex<Readings>>, state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request, now: u32) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let key = req.param(0) ?? ""
+    let by_link = req.route_id == R_SHARED_STATS || req.route_id == R_SHARED_LIVE
+    let lost = if by_link { NOT_SHARED } else { "no such site" }
+    let .Some(id) = std.sync.Shared.with_mutex(state, { mut st => st.id_for(key, by_link) }) else { return problem(404, lost) }
+    let wants = Wants {}
+    if req.route_id == R_STATS || req.route_id == R_SHARED_STATS {
+        wants = read_question(req.body_bytes()) catch { Unclear { why } => return problem(400, why) }
+    }
+    if by_link {
+        let wait = std.sync.Shared.with_mutex(state, { mut st => 
+            let wait = st.links.wait(std.sys.Clock.now())
+            if wait == 0 { st.links.start() }
+            wait
+        })
+        if wait > 0 { return links_busy(wait) }
+    }
+    let began = std.sys.Clock.now()
+    let told = answer_with(inbox, desk, turns, readings, state, id, wants, lost, now)
+    if by_link { std.sync.Shared.with_mutex(state, { mut st => st.links.spend(began, std.sys.Clock.now()) }) }
+    told
+}
+
+priv fn open_look(inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, readings: std.sync.Shared<std.sync.Mutex<Readings>>, state: std.sync.Shared<std.sync.Mutex<State>>, id: str) -> Look needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, NoSite } {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        st.used_memory = true
+        st.look(id, desk, readings, inbox, std.sys.Clock.now())?
+    })
+}
+
+priv fn answer_with(inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, turns: std.sync.Shared<Turns>, readings: std.sync.Shared<std.sync.Mutex<Readings>>, state: std.sync.Shared<std.sync.Mutex<State>>, id: str, wants: Wants, lost: str, now: u32) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    freshen(inbox, desk, turns, readings, state)
+    std.sync.Shared.with(turns, { t => t.sit() })
+    defer std.sync.Shared.with(turns, { t => t.stand() })
+    let look = open_look(inbox, desk, readings, state, id) catch {
+        std.sys.IoError { path, .. } => return failed("could not read $path")
+        NoSite {} => return problem(404, lost)
+    }
+    let told = std.sync.Shared.with(look.store, { store =>
+        if wants.question is .Some(q) { stats(store, look.cols, look.goals, q, wants.filters.view_of(), now) }
+        else { http.Response.json(200, live(store, look.cols, live_since(now))) }
+    })
+    look.close()
+    told
+}
+
+priv fn list_sites(st: State) -> http.Response {
+    let rows: Vec<SiteRow> = []
+    for s in st.sites {
+        let (events, first) = s.read_as ?? (s.store.len(), s.store.first_ts)
+        rows.push(SiteRow {
+            id: s.info.id.clone(), name: s.info.name.clone(), domain: s.info.domain.clone(), events,
+            keep_days: s.info.keep_days, oldest: if events == 0 { 0 } else { first }, share: s.info.share.clone(),
+        })
+    }
+    http.Response.json(200, rows)
+}
 
 priv fn respond(mut st: State, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, req: http.Request, now: u32) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let id = req.param(0) ?? ""
     match req.route_id {
-        R_STATS => {
-            let .Some(at) = st.find(id) else { return problem(404, "no such site") }
-            stats(mut st, at, req.body_bytes(), now)
-        }
-        R_SHARED => {
-            let .Some(at) = st.find_shared(id) else { return problem(404, NOT_SHARED) }
-            http.Response.json(200, SharedSite { name: st.sites[at].info.name.clone() })
-        }
-        R_SHARED_STATS => {
-            let .Some(at) = st.find_shared(id) else { return problem(404, NOT_SHARED) }
-            let began = std.sys.Clock.now()
-            let wait = st.links.wait(began)
-            if wait > 0 { return links_busy(wait) }
-            let told = stats(mut st, at, req.body_bytes(), now)
-            st.links.spend(began, std.sys.Clock.now())
-            told
-        }
-        R_SHARED_LIVE => {
-            let .Some(at) = st.find_shared(id) else { return problem(404, NOT_SHARED) }
-            let began = std.sys.Clock.now()
-            let wait = st.links.wait(began)
-            if wait > 0 { return links_busy(wait) }
-            let told = live_now(mut st, at, now)
-            st.links.spend(began, std.sys.Clock.now())
-            told
-        }
-        R_LIVE => {
-            let .Some(at) = st.find(id) else { return problem(404, "no such site") }
-            live_now(mut st, at, now)
-        }
-        R_SITES => {
-            let rows: Vec<SiteRow> = []
-            for s in st.sites {
-                rows.push(SiteRow {
-                    id: s.info.id.clone(), name: s.info.name.clone(), domain: s.info.domain.clone(), events: s.store.len(),
-                    keep_days: s.info.keep_days, oldest: if s.store.len() == 0 { 0 } else { s.store.first_ts },
-                    share: s.info.share.clone(),
-                })
-            }
-            http.Response.json(200, rows)
-        }
         R_CREATE => {
             if !is_json(req) { return problem(415, "send JSON") }
             let n = std.json.decode_bytes<NewSite>(req.body_bytes()) catch { std.json.Bad { .. } => return problem(400, "a site needs a name") }

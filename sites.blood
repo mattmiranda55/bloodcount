@@ -23,6 +23,8 @@ pub struct Site {
     tried_trim: u32 = 0,
     /// The switch to a new folder isn't certain to survive a crash yet, so nothing may be saved to it.
     unsettled: bool = false,
+    /// Set while questions read the store elsewhere: how many events it has, and when the first was.
+    pub read_as: Option<(u64, u32)> = .None,
 }
 
 priv fn Site.due(site: Site, now: u32) -> bool { site.tried_trim == 0 || now - site.tried_trim >= DAY_SECONDS }
@@ -107,6 +109,8 @@ pub struct State {
     /// Something needed a lot of memory for a moment: starting, a question, or deleting old events.
     pub used_memory: bool,
     pub links: Allowance = Allowance {},
+    /// When the sites were lent out to questions, if they are.
+    pub lent_at: Option<u64> = .None,
     /// Problems from the last upkeep.
     reported: Vec<str>,
 }
@@ -118,6 +122,8 @@ pub struct Allowance {
     used: u64 = 0,
     /// When `used` was last right.
     at: u64 = 0,
+    /// Questions being answered, whose time isn't counted yet.
+    running: u64 = 0,
 }
 
 /// Links may use this much at once, and after that one part in `LINKS_SHARE` of the time.
@@ -132,13 +138,22 @@ priv fn Allowance.used_at(a: Allowance, now: u64) -> u64 {
 /// Seconds to wait before the next question, or 0 when it can be answered now.
 pub fn Allowance.wait(a: Allowance, now: u64) -> u64 {
     let used = a.used_at(now)
+    // Once links are being used a lot, one question at a time, or many could start before the first is counted.
+    if a.running > 0 && used >= LINKS_BURST / 2 { return std.num.max(1, over(used)) }
+    over(used)
+}
+
+priv fn over(used: u64) -> u64 {
     if used < LINKS_BURST { 0 } else { (used - LINKS_BURST) * LINKS_SHARE / 1_000_000_000 + 1 }
 }
+
+pub fn Allowance.start(mut a: Allowance) { a.running += 1 }
 
 /// Counts a question once it is answered, so even one that takes longer than the whole allowance is possible.
 pub fn Allowance.spend(mut a: Allowance, began: u64, ended: u64) {
     a.used = a.used_at(ended) + (if ended > began { ended - began } else { 0 })
     a.at = ended
+    if a.running > 0 { a.running -= 1 }
 }
 
 pub const DAY_SECONDS: u32 = 86_400
@@ -329,6 +344,12 @@ pub fn State.find_shared(st: State, token: str) -> Option<u64> {
         if !share.is_empty() && std.crypto.ct_eq(std.hash.blake3(share), given) { found = .Some(i) }
     }
     found
+}
+
+/// The id of the site with this id, or behind this share link.
+pub fn State.id_for(st: State, key: str, by_link: bool) -> Option<str> {
+    let at = (if by_link { st.find_shared(key) } else { st.find(key) }) ?? return .None
+    .Some(st.sites[at].info.id.clone())
 }
 
 /// Replaces a site's settings, or leaves them as they were if they can't be saved.

@@ -41,6 +41,8 @@ of concept, and Umami (JavaScript on Postgres) is the one to beat. It replaces a
 13. Saving never waits for queries or deletion: done. They lend out the sites' logs, and a separate thread saves to those
     in the meantime. Killed at random during back-to-back 90-day questions about 10 million events, the server lost at
     most the last 0.2 s, where it used to lose up to 0.6 s, and more with longer questions.
+14. Questions run side by side: done. They share stores that can't change while anyone reads them. Changes wait until
+    nobody is, and keep new questions out while they wait. Questions join others for at most 2 s before that happens.
 
 ## Known gaps
 
@@ -50,5 +52,6 @@ of concept, and Umami (JavaScript on Postgres) is the one to beat. It replaces a
   million events, 111 MB after 90-day questions became 83 MB once quiet.
 - Every distinct page, source and so on stays in memory for good.
 - Data from before events moved to column files can't be read, and is refused.
-- Queries wait for each other and for the daily deletion of old events, which takes about 1 s with 50 million events.
+- Questions about the same moment aren't shared, so ten people opening the same dashboard cost ten times as much.
+- Queries wait for the daily deletion of old events, which takes about 1 s with 50 million events.
 - The web server package doesn't give handlers the visitor's address, so a proxy has to supply it.
