@@ -73,29 +73,63 @@ priv fn serve(args: [str], dir: str) needs {
         .Some(std.hash.blake3(std.enc.base64_str("admin:$password", .Standard)))
     }
     let began = std.sys.Clock.now()
-    let state = open_state(dir, login)?
+    let front = open_front(dir, login)?
+    let state = open_state(dir)?
     let total: u64 = 0
     for s in state.sites { total += s.store.len() }
     let ms = (std.sys.Clock.now() - began) / 1_000_000
     std.sys.Stdio.eprintln("bloodcount: ${state.sites.len()} sites, $total events, ready in $ms ms")
 
+    let inbox = std.sync.Shared.new_mutex(state.inbox())
+    defer std.sync.Shared.release_mutex(move inbox)
     let shared = std.sync.Shared.new_mutex(move state)
     defer std.sync.Shared.release_mutex(move shared)
-    let listener = http.listen_on(if public { http.ANY_ADDR } else { http.LOOPBACK }, port.to_u16())?
-    defer { std.sys.Net.close(move listener) ?? () }
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
+    // One query already uses every core, so a second worker is only there to answer while the first waits for the disk.
+    let pool = http.WorkerPool.new(http.WorkerConfig { workers: 2 }) catch { _ => fail Usage { why: "this computer allows too few threads" } }
+    defer pool.release()
+    let stop = std.sync.WaitFlag.new()
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: if public { http.ANY_ADDR } else { http.LOOPBACK }, port: port.to_u16() })?
+    defer handle.release()
     std.sys.Stdio.eprintln("bloodcount: open http://localhost:$port")
-    provide { App.Live(shared.share()) } {
-        // New events are written and synced together a few times a second, so a power cut loses at most that much.
-        http.serve_on_signals(listener, signals, http.ServeOptions { tick_ms: .Some(200) }, { _ =>
-            let now = seconds_now()
-            let problems = std.sync.Shared.with_mutex(shared, { mut st => st.upkeep(now) })
-            for p in problems { std.sys.Stdio.eprintln("bloodcount: $p") }
-            .Continue
-        })?
+    provide { http.SseHub.None, Backroom(front, inbox.share(), shared.share()) } {
+        scope {
+            let workers = fork { pool.run() }
+            let keeper = fork { upkeep(inbox, shared, stop) }
+            let ended = provide { App.Live(front, inbox.share(), shared.share()), http.Exchange.FromApp, http.WorkerLane.FromPool(pool), http.PipeLane.None, http.Ticker.None } {
+                try { server.run_on_signals(signals)?; Option<Usage>.None } catch {
+                    std.sys.IoError { path, kind } => .Some(Usage { why: "the server stopped: $path ${std.text.show(kind)}" })
+                    _ => .Some(Usage { why: "two routes clash" })
+                }
+            }
+            pool.close()
+            stop.notify_all()
+            std.tasks.Task.join_ok(move workers)
+            std.tasks.Task.join_ok(move keeper)
+            if ended is .Some(e) { fail Usage { why: e.why.clone() } }
+        }
     }
-    for p in std.sync.Shared.with_mutex(shared, { mut st => st.save_all() }) { std.sys.Stdio.eprintln("bloodcount: $p") }
+    report(std.sync.Shared.with_mutex(shared, { mut st =>
+        st.absorb(inbox)
+        st.save_all()
+    }))
+}
+
+/// Saves new events a few times a second, so a power cut loses at most that much, and deletes old ones.
+priv fn upkeep(inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, shared: std.sync.Shared<std.sync.Mutex<State>>, stop: std.sync.WaitFlag) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    while !stop.is_set() {
+        let _ = stop.wait_timeout(200_000_000)
+        let now = seconds_now()
+        report(std.sync.Shared.with_mutex(shared, { mut st =>
+            st.absorb(inbox)
+            st.upkeep(now)
+        }))
+    }
+}
+
+priv fn report(problems: Vec<str>) needs { std.sys.Stdio } {
+    for p in problems { std.sys.Stdio.eprintln("bloodcount: $p") }
 }
 
 priv fn demo(args: [str], dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Usage, Damaged, std.sys.IoError } {
@@ -103,7 +137,7 @@ priv fn demo(args: [str], dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.R
     let days = number(args, "--days", 90)?
     let pages = number(args, "--pages", 400)?
     if days == 0 || days > 3650 || pages == 0 || events > 200_000_000 { fail Usage { why: "those numbers are out of range" } }
-    let state = open_state(dir, .None)?
+    let state = open_state(dir)?
     let info = state.create("Demo (made-up traffic)", "demo.example")?
     let at = state.sites.len() - 1
     state.sites[at].log.set_pack_at(PACK_AT * 5)
@@ -113,7 +147,7 @@ priv fn demo(args: [str], dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.R
 
 priv fn export(args: [str], dir: str) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Usage, Damaged, std.sys.IoError } {
     if args.len < 3 { fail Usage { why: "export needs a site id and a file" } }
-    let state = open_state(dir, .None)?
+    let state = open_state(dir)?
     let .Some(at) = state.find(args[1]) else { fail Usage { why: "no site ${args[1]}" } }
     let s = state.sites[at].store
     let fd: std.os.Fd = std.sys.Fs.open(args[2], .Truncate)?

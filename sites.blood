@@ -28,15 +28,32 @@ pub fn Site.record(mut site: Site, h: Hit) { record(mut site.store, mut site.log
 
 pub fn Site.save(mut site: Site) needs { std.sys.Fs } fails { std.sys.IoError } { save(site.store, mut site.log)? }
 
-pub struct State {
-    pub dir: str,
-    pub sites: Vec<Site>,
+/// What every request needs and nothing ever changes, so it can be read without waiting for anyone.
+pub struct Front {
     /// Keys the visitor hashes. Kept on disk so a restart doesn't make everyone look new.
     pub secret: [u8; 32],
-    pub seed: u64,
     /// Hash of `user:password` as sent by the browser, or `None` when only this computer can connect.
     pub login: Option<[u8; 32]>,
     pub zones: Map<str, str>,
+}
+
+/// Where new events wait to be added to their site. It has its own lock, held only for a moment, so receiving an event
+/// never waits for a query, a save or the deletion of old events. Lock the state first when both are needed.
+pub struct Inbox {
+    /// Ids of the sites that accept events.
+    pub sites: Set<str>,
+    pub hits: Vec<Arrival>,
+}
+
+pub struct Arrival { pub site: str, pub hit: Hit }
+
+/// More waiting events than this are refused, so a stuck disk can't use up all memory.
+pub const INBOX_LIMIT: u64 = 500_000
+
+pub struct State {
+    pub dir: str,
+    pub sites: Vec<Site>,
+    pub seed: u64,
     /// Problems from the last upkeep.
     reported: Vec<str>,
 }
@@ -62,7 +79,7 @@ priv fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { std.sys.IoErr
     }
 }
 
-pub fn open_state(dir: str, login: Option<[u8; 32]>) -> State needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Damaged } {
+pub fn open_front(dir: str, login: Option<[u8; 32]>) -> Front needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Damaged } {
     std.sys.Fs.make_dir_all(dir)?
     let secret_path = std.path.join(dir, "secret")
     if !std.sys.Fs.exists(secret_path)? { std.sys.Fs.write_durable(secret_path, random(32)?.view_of(), .Stable)? }
@@ -76,10 +93,12 @@ pub fn open_state(dir: str, login: Option<[u8; 32]>) -> State needs { std.sys.Fs
         let parts = line.split(" ")
         if parts.len() == 2 { zones.insert(parts[0].clone(), parts[1].clone()) }
     }
-    let state = State {
-        dir: dir.clone(), sites: [], secret, seed: std.bytes.load_u64_le(random(8)?.view_of(), 0), login, zones,
-        reported: [],
-    }
+    Front { secret, login, zones }
+}
+
+pub fn open_state(dir: str) -> State needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Damaged } {
+    std.sys.Fs.make_dir_all(dir)?
+    let state = State { dir: dir.clone(), sites: [], seed: std.bytes.load_u64_le(random(8)?.view_of(), 0), reported: [] }
     let list = std.path.join(dir, "sites.json")
     if std.sys.Fs.exists(list)? {
         let raw = std.sys.Fs.read(list)?
@@ -114,6 +133,24 @@ priv fn write_list(dir: str, sites: [Site], skip: str) needs { std.sys.Fs } fail
         if s.info.id != skip { infos.push(s.info.clone()) }
     }
     std.sys.Fs.write_durable(std.path.join(dir, "sites.json"), std.json.encode(infos), .Stable)?
+}
+
+pub fn State.inbox(st: State) -> Inbox {
+    let sites: Set<str> = Set.new()
+    for s in st.sites { let _ = sites.insert(s.info.id.clone()) }
+    Inbox { sites, hits: [] }
+}
+
+/// Adds everything waiting in the inbox to its site. Taking and adding under the state's lock keeps events in order.
+pub fn State.absorb(mut st: State, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>) {
+    let none: Vec<Arrival> = []
+    let hits = std.sync.Shared.with_mutex(inbox, { mut b => std.mem.replace(mut b.hits, move none) })
+    let at: u64 = 0
+    for a in hits {
+        // Neighbours are usually for the same site. Events for a site deleted since then are dropped.
+        if at >= st.sites.len() || st.sites[at].info.id != a.site { at = st.find(a.site) ?? continue }
+        st.sites[at].record(a.hit)
+    }
 }
 
 pub fn State.find(st: State, id: str) -> Option<u64> {

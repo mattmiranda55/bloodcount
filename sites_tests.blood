@@ -47,7 +47,7 @@ layer TrimCuts: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Random } {
         std.sys.Fs.make_dir_all("/data")?
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
         try {
-            let st = open_state("/data", .None)?
+            let st = open_state("/data")?
             ten_days(mut st)?
             st.keep(0, 4)?
             std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/data"))?
@@ -55,7 +55,7 @@ layer TrimCuts: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Random } {
     }
 
     fn run() fails { std.sys.IoError } {
-        let st = try { open_state("/data", .None)? } catch { Damaged { path, .. } => fail calm(path), std.sys.IoError { path, .. } => fail calm(path) }
+        let st = try { open_state("/data")? } catch { Damaged { path, .. } => fail calm(path), std.sys.IoError { path, .. } => fail calm(path) }
         if !st.trim_all(START + 10 * DAY_SECONDS).is_empty() { fail calm("trim") }
         let h = sample(1)
         h.ts = START + 10 * DAY_SECONDS
@@ -64,7 +64,7 @@ layer TrimCuts: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Random } {
     }
 
     fn verify() -> bool fails { std.sys.IoError } {
-        let st = try { open_state("/data", .None)? } catch { Damaged { .. } => return false, std.sys.IoError { path, .. } => fail calm(path) }
+        let st = try { open_state("/data")? } catch { Damaged { .. } => return false, std.sys.IoError { path, .. } => fail calm(path) }
         if st.sites.len() != 1 { return false }
         let n = st.sites[0].store.len()
         // All ten, the four that are recent enough, or those plus the new one.
@@ -72,7 +72,7 @@ layer TrimCuts: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Random } {
         if st.sites[0].store.ts[0] != START + (if n == 10 { 0 } else { 6 * DAY_SECONDS }) { return false }
         // Trying again must finish the job, and it must stay finished.
         if !st.trim_all(START + 10 * DAY_SECONDS).is_empty() { return false }
-        let again = try { open_state("/data", .None)? } catch { Damaged { .. } => return false, std.sys.IoError { path, .. } => fail calm(path) }
+        let again = try { open_state("/data")? } catch { Damaged { .. } => return false, std.sys.IoError { path, .. } => fail calm(path) }
         again.sites[0].store.len() == (if n == 5 { 5 } else { 4 })
     }
 }
@@ -89,7 +89,7 @@ test "a power cut while deleting old events leaves all of them or only the recen
 test "a failed switch never strands new events in a folder nobody opens" {
     for at in 1..=60 { for seed in 0..4 {
         provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
-            let st = open_state("/data", .None)?
+            let st = open_state("/data")?
             ten_days(mut st)?
             st.keep(0, 4)?
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 << 30, meta_eio_at: at })
@@ -102,7 +102,7 @@ test "a failed switch never strands new events in a folder nobody opens" {
             let n = st.sites[0].store.len()
             assert n == 11 || n == 5
             std.sim.Disk.crash(seed)
-            let again = open_state("/data", .None)?
+            let again = open_state("/data")?
             assert dump(again.sites[0].store) == dump(st.sites[0].store)
         }
     } }
@@ -110,7 +110,7 @@ test "a failed switch never strands new events in a folder nobody opens" {
 
 test "nothing is deleted unless a limit is set and passed" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
-        let st = open_state("/data", .None)?
+        let st = open_state("/data")?
         ten_days(mut st)?
         assert st.trim_all(START + 900 * DAY_SECONDS).is_empty()
         assert st.sites[0].store.len() == 10
@@ -123,7 +123,7 @@ test "nothing is deleted unless a limit is set and passed" {
 // The simulated disk removes a folder in one step, so a half-removed one has to be made by hand.
 test "a half-removed old folder is ignored and cleaned up" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
-        let st = open_state("/data", .None)?
+        let st = open_state("/data")?
         ten_days(mut st)?
         st.keep(0, 4)?
         assert st.trim_all(START + 10 * DAY_SECONDS).is_empty()
@@ -133,7 +133,7 @@ test "a half-removed old folder is ignored and cleaned up" {
         assert !std.sys.Fs.exists("$old.gone")?
         std.sys.Fs.make_dir_all("$old.gone")?
         std.sys.write_text("$old.gone/seg-1.bhs", "half of a pack")?
-        let again = open_state("/data", .None)?
+        let again = open_state("/data")?
         assert dump(again.sites[0].store) == dump(st.sites[0].store)
         assert !std.sys.Fs.exists("$old.gone")?
     }

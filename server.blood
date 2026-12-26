@@ -59,14 +59,14 @@ pub fn visitor_id(secret: [u8; 32], now: u32, site: str, address: str, ua: str) 
     std.bytes.load_u64_le(h.finish(), 0)
 }
 
-priv fn country_of(st: State, req: http.Request, zone: str) -> str {
+priv fn country_of(front: Front, req: http.Request, zone: str) -> str {
     let code = req.header("cf-ipcountry") ?? ""
     if code.len() == 2 && code != "XX" && code != "T1" { return code.clone() }
-    st.zones.lookup(zone) ?? ""
+    front.zones.lookup(zone) ?? ""
 }
 
 /// Turns what the script sent into an event, using nothing the page could not already see.
-priv fn read_event(st: State, req: http.Request, e: Event, ua: str, now: u32) -> Hit {
+priv fn read_event(front: Front, req: http.Request, e: Event, ua: str, now: u32) -> Hit {
     let page = read_link(e.url)
     let agent = read_agent(ua)
     let named = query_value(page.query, "utm_source")
@@ -74,22 +74,26 @@ priv fn read_event(st: State, req: http.Request, e: Event, ua: str, now: u32) ->
     let source = if !named.is_empty() { named } else if from == page.host { "" } else { from }
     Hit {
         ts: now,
-        visitor: visitor_id(st.secret, now, e.site, address_of(req), ua),
+        visitor: visitor_id(front.secret, now, e.site, address_of(req), ua),
         texts: [
             page.path.clone(), clip(e.name), source, query_value(page.query, "utm_campaign"),
-            country_of(st, req, e.zone), agent.browser.clone(), agent.system.clone(), agent.device.clone(),
+            country_of(front, req, e.zone), agent.browser.clone(), agent.system.clone(), agent.device.clone(),
         ],
     }
 }
 
-priv fn receive(mut st: State, req: http.Request, now: u32) -> http.Response {
+priv fn receive(front: Front, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, req: http.Request, now: u32) -> http.Response {
     let e = std.json.decode_bytes<Event>(req.body_bytes()) catch { std.json.Bad { .. } => return problem(400, "not a valid event") }
-    let .Some(at) = st.find(e.site) else { return problem(404, "no such site") }
     let ua = req.header("user-agent") ?? ""
-    if is_bot(ua) { return http.Response.empty(202) }
-    let hit = read_event(st, req, e, ua, now)
-    st.sites[at].record(hit)
-    http.Response.empty(202)
+    let bot = is_bot(ua)
+    let arrival = Arrival { site: e.site.clone(), hit: read_event(front, req, e, ua, now) }
+    std.sync.Shared.with_mutex(inbox, { mut b =>
+        if !b.sites.contains(arrival.site) { return problem(404, "no such site") }
+        if bot { return http.Response.empty(202) }
+        if b.hits.len() >= INBOX_LIMIT { return problem(503, "too busy, try again soon") }
+        b.hits.push(arrival)
+        http.Response.empty(202)
+    })
 }
 
 const DIM_NAMES: [str; 9] = ["page", "event", "source", "campaign", "country", "browser", "system", "device", "entry"]
@@ -129,8 +133,8 @@ priv fn stats(st: State, id: str, body: [u8], now: u32) -> http.Response needs {
 priv fn live_since(now: u32) -> u32 { if now > LIVE_SECONDS { now - LIVE_SECONDS } else { 0 } }
 
 /// Lets the request through, or explains why not.
-priv fn refuse(st: State, req: http.Request) -> Option<http.Response> {
-    match st.login {
+priv fn refuse(front: Front, req: http.Request) -> Option<http.Response> {
+    match front.login {
         .Some(want) => {
             let sent = req.header("authorization") ?? ""
             let given: [u8; 32] = if sent.starts_with("Basic ") { std.hash.blake3(sent[6..sent.len()]) } else { [0; 32] }
@@ -157,41 +161,54 @@ priv fn file(kind: str, body: str) -> http.Response {
 /// Changes must be sent as JSON, which other websites' pages can't do without permission.
 priv fn is_json(req: http.Request) -> bool { (req.header("content-type") ?? "").starts_with("application/json") }
 
-pub layer App.Live(move state: std.sync.Shared<std.sync.Mutex<State>>): http.App needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+/// Events and files are answered at once by the thread that owns the connections. Everything that reads or changes a
+/// site is slow enough to go to a worker, so it can't hold up incoming events.
+pub layer App.Live(front: Front, move inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, move state: std.sync.Shared<std.sync.Mutex<State>>): http.App needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", R_INDEX)?
         b.add(.Get, "/app.js", R_APP)?
         b.add(.Get, "/style.css", R_STYLE)?
         b.add(.Get, "/script.js", R_SCRIPT)?
         b.add(.Post, "/api/send", R_SEND)?
-        b.add(.Get, "/api/sites", R_SITES)?
-        b.add(.Post, "/api/sites", R_CREATE)?
-        b.add(.Delete, "/api/sites/{id}", R_DELETE)?
-        b.add(.Patch, "/api/sites/{id}", R_CHANGE)?
-        b.add(.Post, "/api/stats/{id}", R_STATS)?
-        b.add(.Get, "/api/live/{id}", R_LIVE)?
         b.add(.Get, "/healthz", R_HEALTH)?
+        b.add_with_plan(.Get, "/api/sites", R_SITES, .Worker {})?
+        b.add_with_plan(.Post, "/api/sites", R_CREATE, .Worker {})?
+        b.add_with_plan(.Delete, "/api/sites/{id}", R_DELETE, .Worker {})?
+        b.add_with_plan(.Patch, "/api/sites/{id}", R_CHANGE, .Worker {})?
+        b.add_with_plan(.Post, "/api/stats/{id}", R_STATS, .Worker {})?
+        b.add_with_plan(.Get, "/api/live/{id}", R_LIVE, .Worker {})?
     }
 
-    fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(a) { return a }
-        let now = seconds_now()
-        std.sync.Shared.with_mutex(state, { mut st =>
-            if req.route_id == R_SEND { return receive(mut st, req, now).with_header("Access-Control-Allow-Origin", "*") }
-            if req.route_id == R_SCRIPT { return file("text/javascript; charset=utf-8", SCRIPT_JS).with_header("Cache-Control", "public, max-age=3600") }
-            if req.route_id == R_HEALTH { return http.Response.text(200, "ok\n") }
-            if refuse(st, req) is .Some(no) { return no }
-            respond(mut st, req, now)
-        })
-    }
+    fn handle(mut req: http.Request) -> http.Response { route(front, inbox, state, req) }
 }
 
-priv fn respond(mut st: State, req: http.Request, now: u32) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
-    let id = req.param(0) ?? ""
+/// Answers the routes marked `.Worker` above, on another thread.
+pub layer Backroom(front: Front, move inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, move state: std.sync.Shared<std.sync.Mutex<State>>): http.WorkerHandler needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(route(front, inbox, state, req)) }
+}
+
+priv fn route(front: Front, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    if http.unmatched_response(req) is .Some(a) { return a }
+    let now = seconds_now()
+    if req.route_id == R_SEND { return receive(front, inbox, req, now).with_header("Access-Control-Allow-Origin", "*") }
+    if req.route_id == R_SCRIPT { return file("text/javascript; charset=utf-8", SCRIPT_JS).with_header("Cache-Control", "public, max-age=3600") }
+    if req.route_id == R_HEALTH { return http.Response.text(200, "ok\n") }
+    if refuse(front, req) is .Some(no) { return no }
     match req.route_id {
         R_INDEX => file("text/html; charset=utf-8", INDEX_HTML)
         R_APP => file("text/javascript; charset=utf-8", APP_JS)
         R_STYLE => file("text/css; charset=utf-8", STYLE_CSS)
+        _ => std.sync.Shared.with_mutex(state, { mut st =>
+            // So that answers include events from a moment ago.
+            st.absorb(inbox)
+            respond(mut st, inbox, req, now)
+        })
+    }
+}
+
+priv fn respond(mut st: State, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, req: http.Request, now: u32) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let id = req.param(0) ?? ""
+    match req.route_id {
         R_STATS => stats(st, id, req.body_bytes(), now)
         R_LIVE => {
             let .Some(at) = st.find(id) else { return problem(404, "no such site") }
@@ -211,7 +228,11 @@ priv fn respond(mut st: State, req: http.Request, now: u32) -> http.Response nee
             if !is_json(req) { return problem(415, "send JSON") }
             let n = std.json.decode_bytes<NewSite>(req.body_bytes()) catch { std.json.Bad { .. } => return problem(400, "a site needs a name") }
             if n.name.trim().is_empty() { return problem(400, "a site needs a name") }
-            try { http.Response.json(201, st.create(n.name.trim(), n.domain.trim())?) } catch {
+            try {
+                let made = st.create(n.name.trim(), n.domain.trim())?
+                std.sync.Shared.with_mutex(inbox, { mut b => let _ = b.sites.insert(made.id.clone()) })
+                http.Response.json(201, made)
+            } catch {
                 std.sys.IoError { path, .. } => failed("could not write $path")
                 Damaged { path, .. } => failed("$path is damaged")
             }
@@ -225,7 +246,11 @@ priv fn respond(mut st: State, req: http.Request, now: u32) -> http.Response nee
         }
         R_DELETE => {
             let .Some(at) = st.find(id) else { return problem(404, "no such site") }
-            try { st.delete(at)?; http.Response.empty(204) } catch { std.sys.IoError { path, .. } => failed("could not delete $path") }
+            try {
+                st.delete(at)?
+                std.sync.Shared.with_mutex(inbox, { mut b => let _ = b.sites.remove(id) })
+                http.Response.empty(204)
+            } catch { std.sys.IoError { path, .. } => failed("could not delete $path") }
         }
         _ => problem(404, "not found")
     }

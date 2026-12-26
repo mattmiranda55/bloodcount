@@ -41,8 +41,9 @@ use the same browser are counted as one person.
   lost or counted twice.
 - **Old events:** each site can keep everything or only the last 30 days to 2 years. Deleting old events also happens
   in a way that a power cut can't leave half done.
-- **Limits:** all events are held in memory, about 40 bytes each. Very large sites pause for a moment once a day while
-  old events are deleted.
+- **No waiting:** events are received on their own thread. With 50 million events stored and the dashboard asked for
+  over and over, 99% of new events were still accepted within 9 ms.
+- **Limits:** all events are held in memory, about 40 bytes each.
 
 ## Speed
 

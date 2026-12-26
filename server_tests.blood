@@ -16,13 +16,17 @@ fn body_text(r: http.Response) -> str {
     }
 }
 
-bundle Fake = { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, std.tasks.PoolTasks }
+bundle Fake = { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null, std.tasks.PoolTasks }
 
 test "a page view travels from the script to the dashboard" {
     provide { Fake } {
-        let shared = std.sync.Shared.new_mutex(open_state("/data", .None)?)
+        let front = open_front("/data", .None)?
+        let state = open_state("/data")?
+        let inbox = std.sync.Shared.new_mutex(state.inbox())
+        defer std.sync.Shared.release_mutex(move inbox)
+        let shared = std.sync.Shared.new_mutex(move state)
         defer std.sync.Shared.release_mutex(move shared)
-        provide { App.Live(shared.share()) } {
+        provide { App.Live(front, inbox.share(), shared.share()) } {
             let made = http.call(.Post, "/api/sites", "$LOCAL$JSON", r#"{"name":"Mine","domain":"example.com"}"#)
             assert made.status == 201
             let info = std.json.decode<SiteInfo>(body_text(made))?
@@ -35,6 +39,7 @@ test "a page view travels from the script to the dashboard" {
             assert http.call(.Post, "/api/send", MAC, "{nope").status == 400
 
             let got = std.sync.Shared.with_mutex(shared, { mut st =>
+                st.absorb(inbox)
                 answer(st.sites[0].store, Ask { points: [0], to: std.u32.MAX, filters: [], limit: 5 })
             })
             assert got.totals == Totals { views: 1, visitors: 1, visits: 1, bounces: 1, seconds: 0 }
@@ -47,18 +52,57 @@ test "a page view travels from the script to the dashboard" {
             assert body_text(asked).contains("\"views\":1")
             assert std.sync.Shared.with_mutex(shared, { mut st => st.save_all() }).is_empty()
         }
-        let again = open_state("/data", .None)?
+        let again = open_state("/data")?
         assert again.sites.len() == 1 && again.sites[0].store.len() == 1
+    }
+}
+
+test "events are accepted while a query or a clean-up is busy with the sites" {
+    provide { Fake } {
+        let front = open_front("/data", .None)?
+        let state = open_state("/data")?
+        let id = state.create("Mine", "")?.id
+        let gone = state.create("Gone", "")?.id
+        let inbox = std.sync.Shared.new_mutex(state.inbox())
+        defer std.sync.Shared.release_mutex(move inbox)
+        let shared = std.sync.Shared.new_mutex(move state)
+        defer std.sync.Shared.release_mutex(move shared)
+        provide { App.Live(front, inbox.share(), shared.share()) } {
+            // Holding the state's lock here would hang this test if receiving an event needed it.
+            std.sync.Shared.with_mutex(shared, { mut _st =>
+                for n in 0..20 { assert http.call(.Post, "/api/send", MAC, event(if n < 15 { id } else { gone }, "/p$n")).status == 202 }
+            })
+            // Deleting a site drops its waiting events and refuses new ones; the other site keeps all of its own, in order.
+            assert http.call(.Delete, "/api/sites/$gone", LOCAL).status == 204
+            assert http.call(.Post, "/api/send", MAC, event(gone, "/")).status == 404
+            assert http.call(.Post, "/api/send", MAC, event(id, "/last")).status == 202
+            assert body_text(http.call(.Get, "/api/live/$id", LOCAL)).contains("\"visitors\":1")
+            std.sync.Shared.with_mutex(shared, { mut st =>
+                assert st.sites.len() == 1
+                let s = st.sites[0].store
+                assert s.len() == 16
+                for n in 0..15 { assert s.dicts[PAGE].text(s.page[n].to_u64()) == "/p$n" }
+                assert s.dicts[PAGE].text(s.page[15].to_u64()) == "/last"
+            })
+            // A full inbox says so instead of growing for ever.
+            std.sync.Shared.with_mutex(inbox, { mut b =>
+                while b.hits.len() < INBOX_LIMIT { b.hits.push(Arrival { site: "x", hit: Hit { ts: 1, visitor: 1, texts: [] } }) }
+            })
+            assert http.call(.Post, "/api/send", MAC, event(id, "/")).status == 503
+        }
     }
 }
 
 test "bad questions are refused, never a crash" {
     provide { Fake } {
-        let state = open_state("/data", .None)?
+        let front = open_front("/data", .None)?
+        let state = open_state("/data")?
         let id = state.create("Mine", "")?.id
+        let inbox = std.sync.Shared.new_mutex(state.inbox())
+        defer std.sync.Shared.release_mutex(move inbox)
         let shared = std.sync.Shared.new_mutex(move state)
         defer std.sync.Shared.release_mutex(move shared)
-        provide { App.Live(shared.share()) } {
+        provide { App.Live(front, inbox.share(), shared.share()) } {
             for q in [
                 "", "{}", "[]", r#"{"points":[],"to":5,"before":0}"#, r#"{"points":[5,5],"to":9,"before":0}"#,
                 r#"{"points":[5],"to":4,"before":0}"#, r#"{"points":[5],"to":9,"before":6}"#, r#"{"points":[-1],"to":9,"before":0}"#,
@@ -85,11 +129,14 @@ test "bad questions are refused, never a crash" {
 test "the dashboard needs the password, tracking does not" {
     provide { Fake } {
         let login = std.hash.blake3(std.enc.base64_str("admin:secret", .Standard))
-        let state = open_state("/data", .Some(login))?
+        let front = open_front("/data", .Some(login))?
+        let state = open_state("/data")?
         let id = state.create("Mine", "")?.id
+        let inbox = std.sync.Shared.new_mutex(state.inbox())
+        defer std.sync.Shared.release_mutex(move inbox)
         let shared = std.sync.Shared.new_mutex(move state)
         defer std.sync.Shared.release_mutex(move shared)
-        provide { App.Live(shared.share()) } {
+        provide { App.Live(front, inbox.share(), shared.share()) } {
             for path in ["/", "/app.js", "/api/sites", "/api/live/$id"] {
                 assert http.call(.Get, path, LOCAL).status == 401
                 assert http.call(.Get, path, "Authorization: Basic YWRtaW46d3Jvbmc=\r\n").status == 401
@@ -104,9 +151,13 @@ test "the dashboard needs the password, tracking does not" {
 
 test "without a password only this computer's own address is answered" {
     provide { Fake } {
-        let shared = std.sync.Shared.new_mutex(open_state("/data", .None)?)
+        let front = open_front("/data", .None)?
+        let state = open_state("/data")?
+        let inbox = std.sync.Shared.new_mutex(state.inbox())
+        defer std.sync.Shared.release_mutex(move inbox)
+        let shared = std.sync.Shared.new_mutex(move state)
         defer std.sync.Shared.release_mutex(move shared)
-        provide { App.Live(shared.share()) } {
+        provide { App.Live(front, inbox.share(), shared.share()) } {
             assert http.call(.Get, "/api/sites", LOCAL).status == 200
             assert http.call(.Get, "/api/sites", "Host: evil.example\r\n").status == 403
             assert http.call(.Get, "/api/sites", "Host: localhost.evil.example\r\n").status == 403
