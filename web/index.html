@@ -1,1 +1,69 @@
-<!doctype html><title>x</title>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bloodcount</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M8 1c3 4 4.7 6.2 4.7 8.8a4.7 4.7 0 0 1-9.4 0C3.3 7.2 5 5 8 1z' fill='%23c4262e'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top">
+  <h1><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1c3 4 4.7 6.2 4.7 8.8a4.7 4.7 0 0 1-9.4 0C3.3 7.2 5 5 8 1z"/></svg>Bloodcount</h1>
+  <div class="site" id="site-tools" hidden>
+    <label class="hide" for="site">Site</label>
+    <select id="site"></select>
+    <button type="button" id="open-setup">Set up</button>
+    <button type="button" id="open-add">Add site</button>
+  </div>
+  <p class="live" id="live" hidden><span class="dot" aria-hidden="true"></span><span id="live-text"></span></p>
+</header>
+
+<main id="report" hidden>
+  <div class="controls">
+    <div class="ranges" id="ranges" role="group" aria-label="Time range"></div>
+    <div class="chips" id="chips"></div>
+  </div>
+  <div id="results">
+    <section class="figures" id="figures" aria-label="Totals"></section>
+    <section class="trend" aria-labelledby="trend-title">
+      <div class="head">
+        <h2 id="trend-title"></h2>
+        <button type="button" id="as-table" aria-pressed="false">Show as table</button>
+      </div>
+      <div class="plot" id="plot"></div>
+      <div class="table-box" id="trend-table" hidden></div>
+    </section>
+    <div class="panels" id="panels"></div>
+  </div>
+  <p class="foot" id="foot"></p>
+</main>
+
+<main class="start" id="start" hidden>
+  <h2>Add your first site</h2>
+  <p>You’ll get one line to paste into its pages. Visits then show up here within a second.</p>
+  <form id="first-form"></form>
+</main>
+
+<p class="error" id="error" role="alert" hidden></p>
+
+<dialog id="add"><h2>Add a site</h2><form id="add-form"></form></dialog>
+
+<dialog id="setup">
+  <h2 id="setup-title"></h2>
+  <p>Paste this into the <code>&lt;head&gt;</code> of every page. Single-page apps only need it once.</p>
+  <pre id="snippet" tabindex="0"></pre>
+  <div class="row"><button type="button" class="main" id="copy">Copy</button><button type="button" id="close-setup">Close</button></div>
+  <p class="note">To record a custom event, add <code>data-track="signup"</code> to a button, or call <code>bloodcount.track("signup")</code>.</p>
+  <details>
+    <summary>Delete this site</summary>
+    <form id="delete-form">
+      <label for="confirm">This removes all its events for good. Type <b id="delete-name"></b> to confirm.</label>
+      <div class="row"><input id="confirm" autocomplete="off"><button type="submit" class="danger" id="delete" disabled>Delete site</button></div>
+    </form>
+  </details>
+</dialog>
+<div class="tip" id="tip" hidden></div>
+<script src="/app.js"></script>
+</body>
+</html>

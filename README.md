@@ -3,8 +3,7 @@
 Web analytics in one small program, written in [Blood](https://github.com/anomalyco/blood). It receives page views,
 stores them and serves the dashboard, with no separate database to run.
 
-> **Proof of concept, in progress.** The server, storage and queries work; the dashboard page is still being built.
-> Blood is pre-alpha, so don't rely on this for numbers you can't afford to lose.
+> **Proof of concept.** Blood is pre-alpha, so don't rely on this for numbers you can't afford to lose.
 
 ## Run it
 

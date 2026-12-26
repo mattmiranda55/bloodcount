@@ -22,9 +22,9 @@ of concept, and Umami (JavaScript on Postgres) is the one to beat. It replaces a
 ## Stages
 
 1. Storage: done, with power-cut tests.
-2. Queries: done, checked against a slow recount.
-3. Server and tracking script: written, being tested.
-4. Dashboard.
+2. Queries: done, checked against a slow recount and, on a million events, against DuckDB.
+3. Server and tracking script: done.
+4. Dashboard: done.
 5. Benchmarks: page load on a real site with and without the script, events received per second, and dashboard speed
    with millions of events.
 

@@ -55,13 +55,16 @@ pub fn fill(mut site: Site, events: u64, days: u64, now: u32, page_count: u64) n
         if open.len() < 400 || d.roll(100) < 34 {
             // About a third of visits are from someone who has been before.
             let who = if next > 50 && d.roll(3) == 0 { d.roll(next) } else { next += 1; next }
-            let agent = AGENTS[std.hash.wymix(who, 77) % 100 * (std.hash.wymix(who, 78) % 100) / 1000]
+            // Fixed per person, and leaning toward the first choices.
+            let trait_bits = std.hash.wymix(who ^ 0xE7037ED1A0B428DB, 0x8EBC6AF09C88C6E3)
+            let agent = AGENTS[(trait_bits & 1023) * (trait_bits >> 10 & 1023) * AGENTS.len >> 20]
+            let country = COUNTRIES[(trait_bits >> 20 & 1023) * (trait_bits >> 30 & 1023) * COUNTRIES.len >> 20].clone()
             let campaign = d.roll(100) < 6
             let fresh = Hit {
                 ts: 0, visitor: std.hash.wymix(who, 0xA0761D6478BD642F),
                 texts: [
                     "", "", SOURCES[d.lean(SOURCES.len)].clone(), if campaign { CAMPAIGNS[d.lean(3)].clone() } else { "" },
-                    COUNTRIES[std.hash.wymix(who, 79) % 16 * (std.hash.wymix(who, 80) % 16) / 16].clone(),
+                    country,
                     agent.0.clone(), agent.1.clone(), agent.2.clone(),
                 ],
             }
