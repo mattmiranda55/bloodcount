@@ -25,14 +25,16 @@ local = threading.local()
 
 
 def ask(url, method, path, body=None, headers={}):
-    # Connections are kept open, as a browser would.
-    name = url.netloc
+    # Connections are kept open, as a browser would, but Umami closes one that is idle for five seconds.
     if not hasattr(local, "open"):
         local.open = {}
-    c = local.open.setdefault(name, http.client.HTTPConnection(url.hostname, url.port, timeout=300))
+    c, used = local.open.get(url.netloc, (None, 0))
+    if c is None or time.monotonic() - used > 3:
+        c = http.client.HTTPConnection(url.hostname, url.port, timeout=300)
     c.request(method, path, body and json.dumps(body), {"Content-Type": "application/json", **headers})
     r = c.getresponse()
     data = r.read()
+    local.open[url.netloc] = (c, time.monotonic())
     if r.status >= 300:
         sys.exit(f"{method} {url.netloc}{path}: {r.status} {data[:200]}")
     return json.loads(data)
@@ -59,7 +61,7 @@ def umami_page(start, end):
 def blood_page(start, end, days):
     began = time.perf_counter()
     points = [start + i * 86400 for i in range(days)]
-    a = ask(blood, "POST", f"/api/stats/{site}", {"points": points, "to": end, "before": start - (end - start), "limit": 10, "journey": 3})
+    a = ask(blood, "POST", f"/api/stats/{site}", {"points": points, "to": end, "before": start - (end - start), "limit": 50, "journey": 3})
     return (time.perf_counter() - began) * 1000, a
 
 

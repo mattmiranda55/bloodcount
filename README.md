@@ -31,6 +31,7 @@ anything clickable, or call `bloodcount.track("signup")`.
   them to see only the visits that match.
 - **Goals:** pick a page or event and see how many visitors get there. Add up to 8 steps to see where they drop off. End
   a step with `*` to match everything that starts the same, like `/blog/*`.
+- **Journeys:** the most common ways to start a visit, as paths of 2 to 5 pages and events.
 - **Returning visitors:** of the people first seen on a day, how many came back 1 to 28 days later.
 - **Busiest hours** of the week, in your own time zone, and who is on the site right now.
 
@@ -39,6 +40,10 @@ anything clickable, or call `bloodcount.track("signup")`.
 Set `BLOODCOUNT_PASSWORD`, run `./bloodcount serve --public`, and put Caddy or Cloudflare in front of it for HTTPS. The
 proxy also has to pass on each visitor's address, in `X-Forwarded-For` or `CF-Connecting-IP`; without one, visitors who
 use the same browser are counted as one person.
+
+**Share links:** under Set up, a site can get a link that shows its numbers without the password. People with the link
+can't change anything or see other sites, and turning it off stops it at once. They can ask for any range of dates, so
+on a busy server only share a link with people you trust not to keep it working hard.
 
 ## How it works
 
@@ -52,19 +57,20 @@ use the same browser are counted as one person.
 - **Old events:** each site can keep everything or only the last 30 days to 2 years. Deleting old events also happens
   in a way that a power cut can't leave half done.
 - **No waiting:** events are received on their own thread. With 50 million events stored and the dashboard asked for
-  over and over, 99% of new events were still accepted within 9 ms.
+  over and over, 99% of new events were still accepted within about 10 ms.
 - **Limits:** all events are held in memory, about 40 bytes each.
 
 ## Speed
 
 Measured on an Apple M5 with 10 cores, using made-up traffic. Times are for everything on the dashboard at once,
-including three goals and the comparison with the period before, and are the middle of several runs.
+including three goals, journeys and the comparison with the period before, and are the middle of several runs. Memory
+is after a start; answering questions about long ranges adds up to half as much again.
 
 | Events stored | 7 days | 30 days | 90 days | Memory | Start-up |
 |---|---|---|---|---|---|
-| 1 million | 4 ms | 13 ms | 16 ms | 0.1 GB | under 0.1 s |
-| 10 million | 16 ms | 32 ms | 66 ms | 0.5 GB | 0.2 s |
-| 50 million | 46 ms | 149 ms | 347 ms | 2.1 GB | 1.0 s |
+| 1 million | 5 ms | 14 ms | 17 ms | 0.1 GB | under 0.1 s |
+| 10 million | 19 ms | 37 ms | 84 ms | 0.5 GB | 0.2 s |
+| 50 million | 52 ms | 169 ms | 415 ms | 2.0 GB | 0.9 s |
 
 Each goal has to read the whole range. With 50 million events that adds about 10 ms for a goal with a few exact pages or
 events, and 60 ms for one whose steps match most page views.
@@ -76,25 +82,35 @@ slower. On a real Vue site the script made no measurable difference to page load
 ### Next to Umami
 
 The same made-up events in Bloodcount and in [Umami](https://github.com/umami-software/umami) 3.5.1 with PostgreSQL 18,
-on the same Mac. Page views, views per day and visitors per page matched exactly.
+on the same Mac. Page views, views per day, visitors per page, goals and funnels matched exactly, and so did returning
+visitors where both follow the same people.
 
 | | Bloodcount | Umami | |
 |---|---|---|---|
-| 30-day dashboard, 1 million events | 10 ms | 803 ms | 78 times |
-| 7-day dashboard, 10 million events | 11 ms | 1,364 ms | 129 times |
-| 30-day dashboard, 10 million events | 22 ms | 6,563 ms | 295 times |
-| Events received a second, 64 connections | 184,000 | 2,400 | 76 times |
+| 30-day dashboard, 1 million events | 14 ms | 755 ms | 54 times |
+| 7-day dashboard, 10 million events | 21 ms | 1,642 ms | 80 times |
+| 30-day dashboard, 10 million events | 38 ms | 7,517 ms | 196 times |
+| Events received a second, 64 connections | 184,000 | 2,500 | 75 times |
 | Disk for 10 million events | 0.28 GB | about 8.8 GB | 32 times |
-| Memory with 10 million events | 0.6 GB | 2.7 GB | 5 times |
+
+Bloodcount's times are for its whole page. Umami's are for its overview page, which doesn't have goals, returning
+visitors or journeys. Those are separate reports, with these times for 30 days of 10 million events:
+
+| Umami report | Time |
+|---|---|
+| Goal with one step | 283 ms |
+| Funnel with two exact steps | 154 ms |
+| Funnel with three steps, two of them broad | 1,638 ms |
+| Returning visitors | 5,893 ms |
+| Journeys with three steps | 5,076 ms |
 
 What to keep in mind:
 
-- Bloodcount was timed before it had goals, returning visitors, busiest hours and exit pages. Those add about 10 ms to
-  the 30-day dashboard with 10 million events. Umami's times don't include its own versions of these.
-- Umami does more: journeys, revenue, session replay, teams and so on. It also stores more about
-  each event, and its indexes, most of its disk use, serve those features too.
-- PostgreSQL was given 4 GB of cache and more parallel workers than usual, which also raises its memory use. Umami ran as
-  one process, and can run as several.
+- Umami does more: revenue, session replay, heatmaps, teams and so on. It also stores more about each event, and its
+  indexes, most of its disk use, serve those features too.
+- Memory isn't in the table because PostgreSQL uses what it is given. Here that was between 2.5 and 6.2 GB while busy,
+  against 0.5 to 0.8 GB for Bloodcount, which has to hold every event in memory.
+- PostgreSQL was given 4 GB of cache and more parallel workers than usual. Umami ran as one process, and can run as several.
 - Umami can use ClickHouse for large sites, which should be much faster than PostgreSQL. That wasn't tested.
 - Umami saves each event before it replies. Bloodcount replies first and saves about 0.2 seconds later.
 

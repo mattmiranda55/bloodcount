@@ -8,7 +8,7 @@ print(f"{site['events']:,} events in {site['name']}")
 for days in [int(d) for d in sys.argv[2:]] or [1, 7, 30, 90]:
     n = 24 if days == 1 else days
     start = now - days * 86400
-    ask = {"points": [start + i * (days * 86400 // n) for i in range(n)], "to": now, "before": start - days * 86400, "limit": 50}
+    ask = {"points": [start + i * (days * 86400 // n) for i in range(n)], "to": now, "before": start - days * 86400, "limit": 50, "journey": 3}
     req = urllib.request.Request(f"{url}/api/stats/{site['id']}", json.dumps(ask).encode(), {"Content-Type": "application/json"})
     times = []
     for _ in range(9):

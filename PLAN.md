@@ -29,9 +29,11 @@ of concept, and Umami (JavaScript on Postgres) is the one to beat. It replaces a
 6. Queries on every core, exact memory on start-up, deleting old events, custom dates, live list: done.
 7. Receiving events never waits for queries, saving or deletion: done. Measure it with `tools/pauses.py`.
 8. Goals with steps, returning visitors, busiest hours and exit pages: done, checked against slow recounts.
+9. Journeys and read-only share links: done. `tools/umami/compare.py` now times Umami's own reports as well.
 
 ## Known gaps
 
+- Nothing limits how often someone with a share link can ask for numbers.
 - Goals follow a visitor across visits, but not past the change of visitor numbers every 30 days.
 - All events are held in memory.
 - Queries wait for each other and for the daily deletion of old events, which takes about 1 s with 50 million events.
