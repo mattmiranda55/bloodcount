@@ -213,7 +213,7 @@ priv fn is_json(req: http.Request) -> bool { (req.header("content-type") ?? "").
 
 /// Events and files are answered at once by the thread that owns the connections. Everything that reads or changes a
 /// site is slow enough to go to a worker, so it can't hold up incoming events.
-pub layer App.Live(front: Front, move inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, move state: std.sync.Shared<std.sync.Mutex<State>>): http.App needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+pub layer App.Live(front: Front, move inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, move desk: std.sync.Shared<std.sync.Mutex<Desk>>, move state: std.sync.Shared<std.sync.Mutex<State>>): http.App needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", R_INDEX)?
         b.add(.Get, "/app.js", R_APP)?
@@ -233,15 +233,15 @@ pub layer App.Live(front: Front, move inbox: std.sync.Shared<std.sync.Mutex<Inbo
         b.add_with_plan(.Get, "/api/share/{token}/live", R_SHARED_LIVE, .Worker {})?
     }
 
-    fn handle(mut req: http.Request) -> http.Response { route(front, inbox, state, req) }
+    fn handle(mut req: http.Request) -> http.Response { route(front, inbox, desk, state, req) }
 }
 
 /// Answers the routes marked `.Worker` above, on another thread.
-pub layer Backroom(front: Front, move inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, move state: std.sync.Shared<std.sync.Mutex<State>>): http.WorkerHandler needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
-    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(route(front, inbox, state, req)) }
+pub layer Backroom(front: Front, move inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, move desk: std.sync.Shared<std.sync.Mutex<Desk>>, move state: std.sync.Shared<std.sync.Mutex<State>>): http.WorkerHandler needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(route(front, inbox, desk, state, req)) }
 }
 
-priv fn route(front: Front, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+priv fn route(front: Front, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     if http.unmatched_response(req) is .Some(a) { return a }
     let now = seconds_now()
     if req.route_id == R_SEND { return receive(front, inbox, req, now).with_header("Access-Control-Allow-Origin", "*") }
@@ -257,10 +257,18 @@ priv fn route(front: Front, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, state
         _ => std.sync.Shared.with_mutex(state, { mut st =>
             // So that answers include events from a moment ago.
             st.absorb(inbox)
-            respond(mut st, inbox, req, now)
+            if !is_question(req.route_id) { return respond(mut st, inbox, req, now) }
+            // These can take a while, and events that arrive meanwhile must still be saved.
+            st.lend(desk)
+            let told = respond(mut st, inbox, req, now)
+            let _ = st.take_back(desk)
+            told
         })
     }
 }
+
+/// Requests that only read events. The rest may change the sites, so they need the logs at home.
+priv fn is_question(route: u32) -> bool { route == R_STATS || route == R_LIVE || route == R_SHARED_STATS || route == R_SHARED_LIVE }
 
 priv fn respond(mut st: State, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, req: http.Request, now: u32) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let id = req.param(0) ?? ""

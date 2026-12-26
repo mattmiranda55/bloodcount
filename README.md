@@ -55,9 +55,9 @@ one is used that hard, everyone looking at a shared page has to wait for their n
 - **Memory:** events stay on disk, and queries read just the columns and dates they need. What stays in memory is every
   distinct page, source and so on, and the visitors since hashes last changed, at most 30 days ago. Large queries work in
   small rounds, and most of the memory they used goes back to the system after about five quiet seconds.
-- **Safety:** new events are written to a checksummed log and synced about five times a second, then packed into
-  permanent column files. The tests cut the power before and after every disk write and check that no saved event is
-  lost or counted twice.
+- **Safety:** new events are written to a checksummed log and synced about five times a second, even while a long query
+  or the deletion of old events is running, then packed into permanent column files. The tests cut the power before and
+  after every disk write and check that no saved event is lost or counted twice.
 - **Old events:** each site can keep everything or only the last 30 days to 2 years. Deleting old events also happens
   in a way that a power cut can't leave half done.
 - **No waiting:** events are received on their own thread. With 50 million events stored and the dashboard asked for

@@ -28,6 +28,19 @@ pub struct Log {
     /// How many texts of each `Dict` are already in the `names` file.
     named: [u64; 8],
     pack_at: u64,
+    /// A pack failed part way, so the next save must pack again and nothing may be added to the log before that. It
+    /// may turn out to be whole after all, and would hide the log.
+    stuck: bool = false,
+    /// Nothing may be written yet; see `Site.unsettled`.
+    pub held: bool = false,
+}
+
+/// Stands in for the log in `dir` while that is lent out. Nothing can be written to it.
+pub fn Log.away(dir: str) -> Log {
+    Log {
+        dir: dir.clone(), seq: 0, good: 0, logged: 0, pending: std.bytes.Bytes.new(), waiting: 0,
+        packed: Pack {}, named: [0; 8], pack_at: std.u64.MAX, held: true,
+    }
 }
 
 pub fn wal_path(dir: str, n: u64) -> str { std.path.join(dir, "wal-$n.log") }
@@ -199,17 +212,26 @@ priv fn read_names(mut s: Store, b: [u8]) {
 
 /// Adds one event to memory and queues it for the next `save`.
 pub fn record(mut s: Store, mut log: Log, h: Hit) {
+    log.queue(h)
+    s.add(h)
+}
+
+/// Queues an event for the log only. It must be added to the store as well before the next `save`.
+pub fn Log.queue(mut log: Log, h: Hit) {
     push_hit(mut log.pending, h)
     log.waiting += 1
-    s.add(h)
 }
 
 /// Makes every event so far survive a power cut. If it fails, nothing is lost from memory and it can be retried.
 pub fn save(mut s: Store, mut log: Log) needs { std.sys.Fs } fails { std.sys.IoError } {
-    // A failed pack changes nothing that counts, so the retry packs again. It must never go back to the log, because a
-    // half-finished pack may turn out to be whole and hide it.
-    if log.logged + log.waiting >= log.pack_at { return pack(mut s, mut log)? }
-    if log.waiting == 0 { return }
+    if log.stuck || log.logged + log.waiting >= log.pack_at { return pack(mut s, mut log)? }
+    log.append()?
+}
+
+/// Makes every queued event survive a power cut without needing the store, which may be busy. Does nothing when only a
+/// `save` can.
+pub fn Log.append(mut log: Log) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if log.waiting == 0 || log.stuck || log.held { return }
     let fd: std.os.Fd = std.sys.Fs.open(wal_path(log.dir, log.seq), .Append)?
     defer std.sys.Fs.close_quiet(move fd)
     // Drops a record that a crash or a failed save cut short, which would hide everything after it.
@@ -231,7 +253,9 @@ priv fn put(path: str, at: u64, bytes: [u8], how: std.os.SyncMode) needs { std.s
     std.sys.Fs.sync(fd, how)?
 }
 
+/// A failed pack changes nothing that counts, and can be tried again.
 priv fn pack(mut s: Store, mut log: Log) needs { std.sys.Fs } fails { std.sys.IoError } {
+    log.stuck = true
     s.spill(log.dir)?
     let next = Pack { all: s.kept, settled: s.settled, names: log.packed.names, base: s.people.base }
     let bytes = std.bytes.Bytes.new()
@@ -272,6 +296,7 @@ priv fn pack(mut s: Store, mut log: Log) needs { std.sys.Fs } fails { std.sys.Io
     log.logged = 0
     log.waiting = 0
     log.pending.clear()
+    log.stuck = false
     // If this fails the next open removes it.
     std.sys.Fs.remove(wal) catch { std.sys.IoError { .. } => () }
 }

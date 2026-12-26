@@ -30,6 +30,13 @@ test "a trimmed store is the same as one that never saw the older events" (seed:
     }
 }
 
+/// Deletes old events with nothing arriving meanwhile.
+fn trim_now(mut st: State, now: u32) -> Vec<str> needs { std.sys.Fs } {
+    let desk = std.sync.Shared.new_mutex(Desk {})
+    defer std.sync.Shared.release_mutex(move desk)
+    st.trim_all(desk, now)
+}
+
 /// Everything the first site holds.
 fn held(mut st: State) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
     let cols = st.sites[0].read()?
@@ -67,7 +74,7 @@ layer TrimCuts: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Random } {
 
     fn run() fails { std.sys.IoError } {
         let st = try { open_state("/data")? } catch { Damaged { path, .. } => fail calm(path), std.sys.IoError { path, .. } => fail calm(path) }
-        if !st.trim_all(START + 10 * DAY_SECONDS).is_empty() { fail calm("trim") }
+        if !trim_now(mut st, START + 10 * DAY_SECONDS).is_empty() { fail calm("trim") }
         let h = sample(1)
         h.ts = START + 10 * DAY_SECONDS
         st.sites[0].record(h)
@@ -82,7 +89,7 @@ layer TrimCuts: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Random } {
         if n != 10 && n != 4 && n != 5 { return false }
         if st.sites[0].store.first_ts != START + (if n == 10 { 0 } else { 6 * DAY_SECONDS }) { return false }
         // Trying again must finish the job, and it must stay finished.
-        if !st.trim_all(START + 10 * DAY_SECONDS).is_empty() { return false }
+        if !trim_now(mut st, START + 10 * DAY_SECONDS).is_empty() { return false }
         let again = try { open_state("/data")? } catch { Damaged { .. } => return false, std.sys.IoError { path, .. } => fail calm(path) }
         again.sites[0].store.len() == (if n == 5 { 5 } else { 4 })
     }
@@ -97,14 +104,18 @@ test "a power cut while deleting old events leaves all of them or only the recen
     }
 }
 
+// The simulated disk counts from its start, and `ten_days` alone takes 128 writes and 121 changes to folders. Faults have
+// to come after those to test anything, so the tests below check that enough did. A few hit clean-up that may fail.
+
 test "a failed switch never strands new events in a folder nobody opens" {
-    for at in 1..=60 { for seed in 0..4 {
+    let failures: u64 = 0
+    for at in 122..=193 { for seed in 0..4 {
         provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
             let st = open_state("/data")?
             ten_days(mut st)?
             st.keep(0, 4)?
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 << 30, meta_eio_at: at })
-            let _ = st.trim_all(START + 10 * DAY_SECONDS)
+            if !trim_now(mut st, START + 10 * DAY_SECONDS).is_empty() { failures += 1 }
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 << 30 })
             let h = sample(3)
             h.ts = START + 10 * DAY_SECONDS
@@ -117,16 +128,17 @@ test "a failed switch never strands new events in a folder nobody opens" {
             assert held(mut again)? == held(mut st)?
         }
     } }
+    assert failures > 200
 }
 
 test "nothing is deleted unless a limit is set and passed" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let st = open_state("/data")?
         ten_days(mut st)?
-        assert st.trim_all(START + 900 * DAY_SECONDS).is_empty()
+        assert trim_now(mut st, START + 900 * DAY_SECONDS).is_empty()
         assert st.sites[0].store.len() == 10
         st.keep(0, 30)?
-        assert st.trim_all(START + 10 * DAY_SECONDS).is_empty()
+        assert trim_now(mut st, START + 10 * DAY_SECONDS).is_empty()
         assert st.sites[0].store.len() == 10
     }
 }
@@ -137,7 +149,7 @@ test "a half-removed old folder is ignored and cleaned up" {
         let st = open_state("/data")?
         ten_days(mut st)?
         st.keep(0, 4)?
-        assert st.trim_all(START + 10 * DAY_SECONDS).is_empty()
+        assert trim_now(mut st, START + 10 * DAY_SECONDS).is_empty()
         assert st.sites[0].store.len() == 4
         let old = "/data/site-${st.sites[0].info.id}"
         assert !std.sys.Fs.exists(old)?
@@ -148,4 +160,208 @@ test "a half-removed old folder is ignored and cleaned up" {
         assert held(mut again)? == held(mut st)?
         assert !std.sys.Fs.exists("$old.gone")?
     }
+}
+
+/// Sends the next event to the only site, as if it had just arrived.
+fn arrive(inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, site: str, i: u64) {
+    let h = sample(i)
+    h.ts = START + i.to_u32() * DAY_SECONDS
+    std.sync.Shared.with_mutex(inbox, { mut b => b.hits.push(Arrival { site: site.clone(), hit: h.clone() }) })
+}
+
+const ARRIVALS: u64 = 12
+
+/// A site gets an event a day while questions and the deletion of old events keep it busy, and the power can fail at any
+/// write. `acked` is how many events were certainly saved.
+layer BusyCuts(pack_at: u64): std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Random } {
+    let acked: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0)
+
+    fn setup() fails { std.sys.IoError } {
+        std.sync.Shared.with(acked, { a => a.store(0, .SeqCst) })
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+        try {
+            let st = open_state("/data")?
+            let _ = st.create("Mine", "")?
+            st.keep(0, 8)?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/data"))?
+        } catch { Damaged { path, .. } => fail calm(path), std.sys.IoError { path, .. } => fail calm(path) }
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let st = try { open_state("/data")? } catch { Damaged { path, .. } => fail calm(path), std.sys.IoError { path, .. } => fail calm(path) }
+        st.sites[0].log.set_pack_at(pack_at)
+        let id = st.sites[0].info.id.clone()
+        let inbox = std.sync.Shared.new_mutex(st.inbox())
+        defer std.sync.Shared.release_mutex(move inbox)
+        let desk = std.sync.Shared.new_mutex(Desk {})
+        defer std.sync.Shared.release_mutex(move desk)
+        let n: u64 = 0
+        while n < ARRIVALS {
+            // One event is with the site but not saved when the question begins, and two come during it.
+            arrive(inbox, id, n)
+            st.absorb(inbox)
+            let deleting = n == 4
+            st.lend(desk)
+            let made: Option<(Store, Log)> = .None
+            if deleting {
+                made = .Some(try { st.copy_recent(0, START + 2 * DAY_SECONDS)? } catch { Damaged { path, .. } => fail calm(path), std.sys.IoError { path, .. } => fail calm(path) })
+            } else {
+                let cols = st.sites[0].read()?
+                cols.close()
+            }
+            for k in 1..=2 {
+                arrive(inbox, id, n + k)
+                save_late(desk, inbox)
+                if std.sync.Shared.with_mutex(desk, { mut d => d.logs[0].log.waiting }) == 0 {
+                    std.sync.Shared.with(acked, { a => a.store(n + k + 1, .SeqCst) })
+                }
+            }
+            // This one comes too late for the desk.
+            arrive(inbox, id, n + 3)
+            let late = st.take_back(desk)
+            if late.len() != 2 { fail calm("late") }
+            if made is .Some(m) {
+                let (store, log) = m
+                st.switch(0, move store, move log, late.view_of())?
+                st.sites[0].log.set_pack_at(pack_at)
+            }
+            st.absorb(inbox)
+            // Often the next question comes before the regular save.
+            if n % 8 == 4 {
+                if !st.save_all().is_empty() { fail calm("save") }
+                std.sync.Shared.with(acked, { a => a.store(n + 4, .SeqCst) })
+            }
+            n += 4
+        }
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let floor = std.sync.Shared.with(acked, { a => a.load(.SeqCst) })
+        let st = try { open_state("/data")? } catch { Damaged { .. } => return false, std.sys.IoError { path, .. } => fail calm(path) }
+        let cols = st.sites[0].read()?
+        defer cols.close()
+        let n = cols.all.events
+        if n == 0 { return floor == 0 }
+        // Every event has its own day, so what is left must be an unbroken run of days up to the newest saved one.
+        let ts = cols.col(C_TS)
+        let first = (cell(ts, 0) - START) / DAY_SECONDS
+        if first != 0 && first != 2 { return false }
+        for i in 0..n {
+            if cell(ts, i) != START + (first + i.to_u32()) * DAY_SECONDS { return false }
+        }
+        first.to_u64() + n >= floor
+    }
+}
+
+// One test for each, so that they can run at the same time.
+test "events that arrive while a site is busy survive a power cut, once each" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, BusyCuts(1000) } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+        assert sweep.edges() > 30
+    }
+}
+
+test "events that arrive while a site is busy survive a power cut, with some packed" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, BusyCuts(5) } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+        assert sweep.edges() > 30
+    }
+}
+
+test "events that arrive while a site is busy survive a power cut, with all packed" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, BusyCuts(2) } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+        assert sweep.edges() > 30
+    }
+}
+
+test "a failed write while the sites are busy is made good afterwards" {
+    let failures: u64 = 0
+    for at in 129..=330 { for seed in 0..2 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+            let st = open_state("/data")?
+            ten_days(mut st)?
+            st.keep(0, 4)?
+            let id = st.sites[0].info.id.clone()
+            let inbox = std.sync.Shared.new_mutex(st.inbox())
+            defer std.sync.Shared.release_mutex(move inbox)
+            let desk = std.sync.Shared.new_mutex(Desk {})
+            defer std.sync.Shared.release_mutex(move desk)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 1 << 30 })
+            let failed = false
+            for i in 10..16 {
+                arrive(inbox, id, i)
+                st.absorb(inbox)
+                if !st.save_all().is_empty() { failed = true }
+                st.lend(desk)
+                arrive(inbox, id, i + 10)
+                save_late(desk, inbox)
+                if std.sync.Shared.with_mutex(desk, { mut d => d.logs[0].log.waiting }) > 0 { failed = true }
+                let _ = st.take_back(desk)
+            }
+            if !st.trim_all(desk, START + 10 * DAY_SECONDS).is_empty() { failed = true }
+            if failed { failures += 1 }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 << 30 })
+            assert st.save_all().is_empty()
+            let n = st.sites[0].store.len()
+            assert n == 22 || n == 16
+            std.sim.Disk.crash(seed)
+            let again = open_state("/data")?
+            assert held(mut again)? == held(mut st)?
+        }
+    } }
+    assert failures > 300
+}
+
+test "a power cut soon after a failed write loses nothing that was saved while the site was busy" {
+    let failures: u64 = 0
+    for at in 129..=230 { for seed in 0..8 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+            let st = open_state("/data")?
+            ten_days(mut st)?
+            let id = st.sites[0].info.id.clone()
+            let inbox = std.sync.Shared.new_mutex(st.inbox())
+            defer std.sync.Shared.release_mutex(move inbox)
+            let desk = std.sync.Shared.new_mutex(Desk {})
+            defer std.sync.Shared.release_mutex(move desk)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 1 << 30 })
+            let acked: u64 = 10
+            let n: u64 = 10
+            let failed = false
+            // Goes on until a save fails and the next question comes before it was tried again.
+            while n < 20 && !failed {
+                arrive(inbox, id, n)
+                st.absorb(inbox)
+                failed = !st.save_all().is_empty()
+                if !failed { acked = n + 1 }
+                st.lend(desk)
+                arrive(inbox, id, n + 1)
+                save_late(desk, inbox)
+                if std.sync.Shared.with_mutex(desk, { mut d => d.logs[0].log.waiting }) == 0 { acked = n + 2 }
+                let _ = st.take_back(desk)
+                n += 2
+            }
+            if failed { failures += 1 }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 << 30 })
+            std.sim.Disk.crash(seed)
+            let again = open_state("/data")?
+            let left = again.sites[0].store.len()
+            assert left >= acked && left <= n
+            let cols = again.sites[0].read()?
+            defer cols.close()
+            for i in 0..left { assert cell(cols.col(C_TS), i) == START + i.to_u32() * DAY_SECONDS }
+        }
+    } }
+    // The rest hit a write that `save_late` tried, or came after the last one.
+    assert failures > 300
 }

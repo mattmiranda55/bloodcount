@@ -51,6 +51,50 @@ pub struct Inbox {
     pub hits: Vec<Arrival>,
 }
 
+/// Where the sites' logs are while a question or the deletion of old events keeps the sites busy, so that new events can
+/// still be saved. Lock the state first, then this, then the inbox. This lock is held while the disk works, so whoever
+/// receives events must never need it.
+///
+/// While a log is at home, every event in it or queued for it is also in its site's store. Packing relies on that.
+pub struct Desk {
+    lent: bool = false,
+    logs: Vec<Lent> = [],
+    /// Events queued for their log here, that their site's store doesn't have yet. Oldest first.
+    late: Vec<Arrival> = [],
+}
+
+struct Lent { site: str, log: Log }
+
+/// Saves what has arrived while the sites are busy. What can't be saved now stays queued, and `State.upkeep` tries again
+/// and reports it.
+pub fn save_late(desk: std.sync.Shared<std.sync.Mutex<Desk>>, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>) needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex(desk, { mut d =>
+        // With too many waiting already, the inbox is left to fill up and refuse more.
+        if !d.lent || d.late.len() >= INBOX_LIMIT { return }
+        let at: u64 = 0
+        for a in take_hits(inbox) {
+            if at >= d.logs.len() || d.logs[at].site != a.site { at = d.find(a.site) ?? continue }
+            d.logs[at].log.queue(a.hit)
+            d.late.push(a.clone())
+        }
+        for i in 0..d.logs.len() {
+            d.logs[i].log.append() catch { std.sys.IoError { .. } => () }
+        }
+    })
+}
+
+priv fn Desk.find(d: Desk, site: str) -> Option<u64> {
+    for i in 0..d.logs.len() {
+        if d.logs[i].site == site { return .Some(i) }
+    }
+    .None
+}
+
+priv fn take_hits(inbox: std.sync.Shared<std.sync.Mutex<Inbox>>) -> Vec<Arrival> {
+    let none: Vec<Arrival> = []
+    std.sync.Shared.with_mutex(inbox, { mut b => std.mem.replace(mut b.hits, move none) })
+}
+
 pub struct Arrival { pub site: str, pub hit: Hit }
 
 /// More waiting events than this are refused, so a stuck disk can't use up all memory.
@@ -182,14 +226,48 @@ pub fn State.inbox(st: State) -> Inbox {
 
 /// Adds everything waiting in the inbox to its site. Taking and adding under the state's lock keeps events in order.
 pub fn State.absorb(mut st: State, inbox: std.sync.Shared<std.sync.Mutex<Inbox>>) {
-    let none: Vec<Arrival> = []
-    let hits = std.sync.Shared.with_mutex(inbox, { mut b => std.mem.replace(mut b.hits, move none) })
     let at: u64 = 0
-    for a in hits {
+    for a in take_hits(inbox) {
         // Neighbours are usually for the same site. Events for a site deleted since then are dropped.
         if at >= st.sites.len() || st.sites[at].info.id != a.site { at = st.find(a.site) ?? continue }
         st.sites[at].record(a.hit)
     }
+}
+
+/// Hands every site's log to `desk`, so events can be saved while the sites are busy. Until `take_back`, nothing may be
+/// added to a site or saved from it.
+pub fn State.lend(mut st: State, desk: std.sync.Shared<std.sync.Mutex<Desk>>) {
+    let logs: Vec<Lent> = []
+    for i in 0..st.sites.len() {
+        st.sites[i].log.held = st.sites[i].unsettled
+        let away = Log.away(st.sites[i].log.dir)
+        logs.push(Lent { site: st.sites[i].info.id.clone(), log: std.mem.replace(mut st.sites[i].log, move away) })
+    }
+    std.sync.Shared.with_mutex(desk, { mut d =>
+        d.logs = move logs
+        d.lent = true
+    })
+}
+
+/// Undoes `lend`, and adds what arrived in between to the sites. Returns those events.
+pub fn State.take_back(mut st: State, desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> Vec<Arrival> {
+    let none: Vec<Arrival> = []
+    let away: Vec<Lent> = []
+    let (logs, late) = std.sync.Shared.with_mutex(desk, { mut d =>
+        d.lent = false
+        (std.mem.replace(mut d.logs, move away), std.mem.replace(mut d.late, move none))
+    })
+    // The sites can't have changed, so they are still in the same order.
+    for i in 0..st.sites.len() {
+        st.sites[i].log = std.mem.replace(mut logs[i].log, Log.away(""))
+        st.sites[i].log.held = false
+    }
+    let at: u64 = 0
+    for a in late {
+        if at >= st.sites.len() || st.sites[at].info.id != a.site { at = st.find(a.site) ?? continue }
+        st.sites[at].store.add(a.hit)
+    }
+    late
 }
 
 pub fn State.find(st: State, id: str) -> Option<u64> {
@@ -266,7 +344,7 @@ priv fn State.change(mut st: State, at: u64, move next: SiteInfo) needs { std.sy
 }
 
 /// Deletes events past their site's limit. Runs at most about once a day per site, so events go up to a day late.
-pub fn State.trim_all(mut st: State, now: u32) -> Vec<str> needs { std.sys.Fs } {
+pub fn State.trim_all(mut st: State, desk: std.sync.Shared<std.sync.Mutex<Desk>>, now: u32) -> Vec<str> needs { std.sys.Fs } {
     let problems: Vec<str> = []
     for i in 0..st.sites.len() {
         let days = st.sites[i].info.keep_days
@@ -275,7 +353,7 @@ pub fn State.trim_all(mut st: State, now: u32) -> Vec<str> needs { std.sys.Fs } 
         if st.sites[i].store.first_ts >= now - age || !st.sites[i].due(now) { continue }
         st.sites[i].tried_trim = now
         st.used_memory = true
-        st.trim(i, now - age) catch {
+        st.trim(i, now - age, desk) catch {
             std.sys.IoError { path, .. } => problems.push("could not delete old events: $path")
             Damaged { path, .. } => problems.push("could not delete old events: $path is damaged")
         }
@@ -285,14 +363,35 @@ pub fn State.trim_all(mut st: State, now: u32) -> Vec<str> needs { std.sys.Fs } 
 
 /// Writes what is left to a new folder, lists it, then retires the old one. A failure or crash at any point leaves the
 /// old folder in use; see `choose_folder`.
-priv fn State.trim(mut st: State, at: u64, cutoff: u32) needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
-    let was = st.sites[at].info.clone()
-    let next = was.clone()
+priv fn State.trim(mut st: State, at: u64, cutoff: u32, desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    st.lend(desk)
+    let (store, log) = st.copy_recent(at, cutoff) catch {
+        std.sys.IoError { path, kind } => {
+            let _ = st.take_back(desk)
+            fail std.sys.IoError { path, kind }
+        }
+        Damaged { path, why } => {
+            let _ = st.take_back(desk)
+            fail Damaged { path, why }
+        }
+    }
+    let late = st.take_back(desk)
+    st.switch(at, move store, move log, late.view_of())?
+}
+
+/// The version after a site's current one, which lives in another folder.
+priv fn State.next_version(st: State, at: u64) -> SiteInfo {
+    let next = st.sites[at].info.clone()
     next.version += 1
-    let dir = site_dir(st.dir, next)
+    next
+}
+
+/// Copies what is left to a new folder.
+pub fn State.copy_recent(mut st: State, at: u64, cutoff: u32) -> (Store, Log) needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    let dir = site_dir(st.dir, st.next_version(at))
     if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? }
     let cols = st.sites[at].read()?
-    let (store, log) = try { copy_since(st.sites[at].store, cols, cutoff, dir, PACK_AT)? } catch {
+    let made = try { copy_since(st.sites[at].store, cols, cutoff, dir, PACK_AT)? } catch {
         std.sys.IoError { path, kind } => {
             cols.close()
             fail std.sys.IoError { path, kind }
@@ -303,6 +402,17 @@ priv fn State.trim(mut st: State, at: u64, cutoff: u32) needs { std.sys.Fs } fai
         }
     }
     cols.close()
+    made
+}
+
+/// Starts using the new folder. `late` holds the events that arrived during the copying, which are only in the old one.
+pub fn State.switch(mut st: State, at: u64, move store: Store, move log: Log, late: [Arrival]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let was = st.sites[at].info.clone()
+    let next = st.next_version(at)
+    for a in late {
+        if a.site == was.id { record(mut store, mut log, a.hit) }
+    }
+    save(mut store, mut log)?
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(st.dir))?
     st.sites[at].info = next.clone()
     let failure = try {
@@ -344,9 +454,9 @@ pub fn State.save_all(mut st: State) -> Vec<str> needs { std.sys.Fs } {
 
 /// What the server does a few times a second: saves new events and deletes old ones. Returns only new problems, because
 /// one like a full disk would otherwise be reported several times a second.
-pub fn State.upkeep(mut st: State, now: u32) -> Vec<str> needs { std.sys.Fs } {
+pub fn State.upkeep(mut st: State, desk: std.sync.Shared<std.sync.Mutex<Desk>>, now: u32) -> Vec<str> needs { std.sys.Fs } {
     let problems = st.save_all()
-    for p in st.trim_all(now) { problems.push(p.clone()) }
+    for p in st.trim_all(desk, now) { problems.push(p.clone()) }
     let fresh: Vec<str> = []
     for p in problems {
         if !st.reported.contains(p) { fresh.push(p.clone()) }

@@ -38,6 +38,9 @@ of concept, and Umami (JavaScript on Postgres) is the one to beat. It replaces a
 11. Less memory for large queries: done. They work in rounds and the server hands memory back when it is quiet. With 50
     million events, what a 90-day question leaves behind went from about 0.5 GB to 0.23 GB, for about 10% more time.
 12. A limit on share links: done. It counts time used, not requests, so it suits small and large sites alike.
+13. Saving never waits for queries or deletion: done. They lend out the sites' logs, and a separate thread saves to those
+    in the meantime. Killed at random during back-to-back 90-day questions about 10 million events, the server lost at
+    most the last 0.2 s, where it used to lose up to 0.6 s, and more with longer questions.
 
 ## Known gaps
 
@@ -48,5 +51,4 @@ of concept, and Umami (JavaScript on Postgres) is the one to beat. It replaces a
 - Every distinct page, source and so on stays in memory for good.
 - Data from before events moved to column files can't be read, and is refused.
 - Queries wait for each other and for the daily deletion of old events, which takes about 1 s with 50 million events.
-- A power cut during a long query can lose the events received since it began, not just the last 200 ms.
 - The web server package doesn't give handlers the visitor's address, so a proxy has to supply it.

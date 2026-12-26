@@ -24,9 +24,11 @@ test "a page view travels from the script to the dashboard" {
         let state = open_state("/data")?
         let inbox = std.sync.Shared.new_mutex(state.inbox())
         defer std.sync.Shared.release_mutex(move inbox)
+        let desk = std.sync.Shared.new_mutex(Desk {})
+        defer std.sync.Shared.release_mutex(move desk)
         let shared = std.sync.Shared.new_mutex(move state)
         defer std.sync.Shared.release_mutex(move shared)
-        provide { App.Live(front, inbox.share(), shared.share()) } {
+        provide { App.Live(front, inbox.share(), desk.share(), shared.share()) } {
             let made = http.call(.Post, "/api/sites", "$LOCAL$JSON", r#"{"name":"Mine","domain":"example.com"}"#)
             assert made.status == 201
             let info = std.json.decode<SiteInfo>(body_text(made))?
@@ -74,9 +76,11 @@ test "events are accepted while a query or a clean-up is busy with the sites" {
         let gone = state.create("Gone", "")?.id
         let inbox = std.sync.Shared.new_mutex(state.inbox())
         defer std.sync.Shared.release_mutex(move inbox)
+        let desk = std.sync.Shared.new_mutex(Desk {})
+        defer std.sync.Shared.release_mutex(move desk)
         let shared = std.sync.Shared.new_mutex(move state)
         defer std.sync.Shared.release_mutex(move shared)
-        provide { App.Live(front, inbox.share(), shared.share()) } {
+        provide { App.Live(front, inbox.share(), desk.share(), shared.share()) } {
             // Holding the state's lock here would hang this test if receiving an event needed it.
             std.sync.Shared.with_mutex(shared, { mut _st =>
                 for n in 0..20 { assert http.call(.Post, "/api/send", MAC, event(if n < 15 { id } else { gone }, "/p$n")).status == 202 }
@@ -112,9 +116,11 @@ test "bad questions are refused, never a crash" {
         let id = state.create("Mine", "")?.id
         let inbox = std.sync.Shared.new_mutex(state.inbox())
         defer std.sync.Shared.release_mutex(move inbox)
+        let desk = std.sync.Shared.new_mutex(Desk {})
+        defer std.sync.Shared.release_mutex(move desk)
         let shared = std.sync.Shared.new_mutex(move state)
         defer std.sync.Shared.release_mutex(move shared)
-        provide { App.Live(front, inbox.share(), shared.share()) } {
+        provide { App.Live(front, inbox.share(), desk.share(), shared.share()) } {
             for q in [
                 "", "{}", "[]", r#"{"points":[],"to":5,"before":0}"#, r#"{"points":[5,5],"to":9,"before":0}"#,
                 r#"{"points":[5],"to":4,"before":0}"#, r#"{"points":[5],"to":9,"before":6}"#, r#"{"points":[-1],"to":9,"before":0}"#,
@@ -150,9 +156,11 @@ test "the dashboard needs the password, tracking does not" {
         let id = state.create("Mine", "")?.id
         let inbox = std.sync.Shared.new_mutex(state.inbox())
         defer std.sync.Shared.release_mutex(move inbox)
+        let desk = std.sync.Shared.new_mutex(Desk {})
+        defer std.sync.Shared.release_mutex(move desk)
         let shared = std.sync.Shared.new_mutex(move state)
         defer std.sync.Shared.release_mutex(move shared)
-        provide { App.Live(front, inbox.share(), shared.share()) } {
+        provide { App.Live(front, inbox.share(), desk.share(), shared.share()) } {
             for path in ["/", "/api/sites", "/api/live/$id"] {
                 assert http.call(.Get, path, LOCAL).status == 401
                 assert http.call(.Get, path, "Authorization: Basic YWRtaW46d3Jvbmc=\r\n").status == 401
@@ -175,9 +183,11 @@ test "a share link shows one site to anyone, and nothing else" {
         let other = state.create("Private one", "")?.id
         let inbox = std.sync.Shared.new_mutex(state.inbox())
         defer std.sync.Shared.release_mutex(move inbox)
+        let desk = std.sync.Shared.new_mutex(Desk {})
+        defer std.sync.Shared.release_mutex(move desk)
         let shared = std.sync.Shared.new_mutex(move state)
         defer std.sync.Shared.release_mutex(move shared)
-        provide { App.Live(front, inbox.share(), shared.share()) } {
+        provide { App.Live(front, inbox.share(), desk.share(), shared.share()) } {
             let ask = r#"{"points":[0],"to":4000000000,"before":0}"#
             assert http.call(.Patch, "/api/sites/$id", "$LOCAL$JSON", r#"{"shared":true}"#).status == 401
             assert http.call(.Patch, "/api/sites/$id", "$owner$JSON", r#"{"shared":true}"#).status == 204
@@ -222,9 +232,11 @@ test "share links can't take more than their part of the server's time" {
         let (one, two) = (state.sites[0].info.share.clone(), state.sites[1].info.share.clone())
         let inbox = std.sync.Shared.new_mutex(state.inbox())
         defer std.sync.Shared.release_mutex(move inbox)
+        let desk = std.sync.Shared.new_mutex(Desk {})
+        defer std.sync.Shared.release_mutex(move desk)
         let shared = std.sync.Shared.new_mutex(move state)
         defer std.sync.Shared.release_mutex(move shared)
-        provide { App.Live(front, inbox.share(), shared.share()) } {
+        provide { App.Live(front, inbox.share(), desk.share(), shared.share()) } {
             let ask = r#"{"points":[0],"to":4000000000,"before":0}"#
             // Questions that take no time are never refused, however many there are.
             for _ in 0..500 { assert http.call(.Post, "/api/share/$one/stats", LOCAL, ask).status == 200 }
@@ -288,9 +300,11 @@ test "without a password only this computer's own address is answered" {
         let state = open_state("/data")?
         let inbox = std.sync.Shared.new_mutex(state.inbox())
         defer std.sync.Shared.release_mutex(move inbox)
+        let desk = std.sync.Shared.new_mutex(Desk {})
+        defer std.sync.Shared.release_mutex(move desk)
         let shared = std.sync.Shared.new_mutex(move state)
         defer std.sync.Shared.release_mutex(move shared)
-        provide { App.Live(front, inbox.share(), shared.share()) } {
+        provide { App.Live(front, inbox.share(), desk.share(), shared.share()) } {
             assert http.call(.Get, "/api/sites", LOCAL).status == 200
             assert http.call(.Get, "/api/sites", "Host: evil.example\r\n").status == 403
             assert http.call(.Get, "/api/sites", "Host: localhost.evil.example\r\n").status == 403
@@ -306,4 +320,37 @@ test "visitor numbers depend on every part and rotate" {
     assert a != visitor_id(k, 1_700_000_000, "t", "1.2.3.4", "ua")
     assert a != visitor_id(k, 1_700_000_000, "s", "1.2.3.5", "ua")
     assert a != visitor_id(k, 1_703_000_000, "s", "1.2.3.4", "ua")
+}
+
+test "answers are the same whether events were saved before, during or after a question" {
+    provide { Fake } {
+        let front = open_front("/data", .None)?
+        let state = open_state("/data")?
+        let id = state.create("Mine", "")?.id
+        let inbox = std.sync.Shared.new_mutex(state.inbox())
+        defer std.sync.Shared.release_mutex(move inbox)
+        let desk = std.sync.Shared.new_mutex(Desk {})
+        defer std.sync.Shared.release_mutex(move desk)
+        let shared = std.sync.Shared.new_mutex(move state)
+        defer std.sync.Shared.release_mutex(move shared)
+        provide { App.Live(front, inbox.share(), desk.share(), shared.share()) } {
+            for n in 0..30 {
+                assert http.call(.Post, "/api/send", MAC, event(id, "/p")).status == 202
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    if n % 3 == 0 { st.absorb(inbox) }
+                    st.lend(desk)
+                    if n % 3 != 1 { save_late(desk, inbox) }
+                    let _ = st.take_back(desk)
+                    if n % 7 == 0 {
+                        st.absorb(inbox)
+                        let _ = st.save_all()
+                    }
+                })
+                let told = http.call(.Post, "/api/stats/$id", LOCAL, r#"{"points":[0],"to":4000000000,"before":0}"#)
+                assert body_text(told).contains("\"views\":${n + 1},")
+            }
+            std.sync.Shared.with_mutex(shared, { mut st => let _ = st.save_all() })
+        }
+        assert open_state("/data")?.sites[0].store.len() == 30
+    }
 }
