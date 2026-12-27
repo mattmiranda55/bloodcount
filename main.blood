@@ -31,6 +31,9 @@ priv fn number(args: [str], name: str, fallback: u64) -> u64 fails { Usage } {
 }
 
 pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, CLibrary } { let _ = share_memory() }
+    }
     provide { std.sys.Host, std.tasks.PoolTasks } {
         try { run(std.os.args().view_of())?; 0 } catch {
             Usage { why } => { std.sys.Stdio.eprintln("bloodcount: $why\n\n$HELP"); 2 }
@@ -106,6 +109,7 @@ priv fn serve(args: [str], dir: str) needs {
             let workers = fork { pool.run() }
             let keeper = fork { upkeep(inbox, desk, turns, readings, shared, stop) }
             let saver = fork { save_while_busy(inbox, desk, stop) }
+            let cleaner = fork { delete_old(inbox, desk, turns, readings, shared, stop) }
             let ended = provide { App.Live(front, inbox.share(), desk.share(), turns.share(), answers.share(), readings, shared.share()), http.Exchange.FromApp, http.WorkerLane.FromPool(pool), http.PipeLane.None, http.Ticker.None } {
                 try { server.run_on_signals(signals)?; Option<Usage>.None } catch {
                     std.sys.IoError { path, kind } => .Some(Usage { why: "the server stopped: $path ${std.text.show(kind)}" })
@@ -117,6 +121,7 @@ priv fn serve(args: [str], dir: str) needs {
             std.tasks.Task.join_ok(move workers)
             std.tasks.Task.join_ok(move keeper)
             std.tasks.Task.join_ok(move saver)
+            std.tasks.Task.join_ok(move cleaner)
             if ended is .Some(e) { fail Usage { why: e.why.clone() } }
         }
     }
@@ -140,12 +145,11 @@ priv fn hand_back() {
     for _ in 0..128 { blank.push(Vec.with_capacity(8 << 20)) }
 }
 
-/// Saves new events a few times a second, so a power cut loses at most that much, and deletes old ones.
+/// Saves new events a few times a second, so a power cut loses at most that much.
 priv fn upkeep(inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, turns: std.sync.Shared<Turns>, readings: std.sync.Shared<std.sync.Mutex<Readings>>, shared: std.sync.Shared<std.sync.Mutex<State>>, stop: std.sync.WaitFlag) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let quiet: u64 = 0
     while !stop.is_set() {
         let _ = stop.wait_timeout(200_000_000)
-        let now = seconds_now()
         // Questions come first until what they see is out of date. `save_while_busy` saves new events until then.
         if !std.sync.Shared.with(turns, { t => t.try_alone() }) {
             quiet = 0
@@ -155,7 +159,7 @@ priv fn upkeep(inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, desk: std.sync.Sha
         let problems = std.sync.Shared.with_mutex(shared, { mut st =>
             st.come_home(desk, readings)
             st.absorb(inbox)
-            let found = st.upkeep(desk, now)
+            let found = st.upkeep()
             if st.used_memory { quiet = 0 }
             st.used_memory = false
             found
@@ -239,4 +243,55 @@ priv fn push_cell(mut out: std.bytes.Bytes, text: [u8]) {
         out.push_byte(b)
     }
     out.push_byte('"')
+}
+
+/// Deletes old events, one site at a time.
+priv fn delete_old(inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, turns: std.sync.Shared<Turns>, readings: std.sync.Shared<std.sync.Mutex<Readings>>, shared: std.sync.Shared<std.sync.Mutex<State>>, stop: std.sync.WaitFlag) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    while !stop.is_set() {
+        let _ = stop.wait_timeout(200_000_000)
+        let now = seconds_now()
+        if std.sync.Shared.with_mutex(shared, { mut st => st.trim_due(now) }).is_none() { continue }
+        let problem = try {
+            trim_one(inbox, desk, turns, readings, shared, stop, now)?
+            Option<str>.None
+        } catch {
+            std.sys.IoError { path, .. } => .Some("could not delete old events: $path")
+            Damaged { path, .. } => .Some("could not delete old events: $path is damaged")
+        }
+        if problem is .Some(p) { report([p.clone()]) }
+        for dir in std.sync.Shared.with_mutex(shared, { mut st => st.take_gone() }) { throw_away(dir) }
+    }
+}
+
+priv fn trim_one(inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, turns: std.sync.Shared<Turns>, readings: std.sync.Shared<std.sync.Mutex<Readings>>, shared: std.sync.Shared<std.sync.Mutex<State>>, stop: std.sync.WaitFlag, now: u32) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Damaged } {
+    let .Some(t) = {
+        std.sync.Shared.with(turns, { t => t.alone() })
+        defer std.sync.Shared.with(turns, { t => t.leave_alone() })
+        std.sync.Shared.with_mutex(shared, { mut st =>
+            st.come_home(desk, readings)
+            st.absorb(inbox)
+            st.next_trim(now)?
+        })
+    } else { return }
+    let .Some(made) = t.copy_rows(stop) catch {
+        std.sys.IoError { path, kind } => {
+            throw_away(t.dir)
+            // Deleting the whole site also takes away what was being copied.
+            if std.sync.Shared.with_mutex(shared, { mut st => st.find(t.site) }).is_none() { return }
+            fail std.sys.IoError { path, kind }
+        }
+        Damaged { path, why } => {
+            throw_away(t.dir)
+            fail Damaged { path, why }
+        }
+    } else { return throw_away(t.dir) }
+    let (store, log) = made
+    std.sync.Shared.with(turns, { t => t.alone() })
+    defer std.sync.Shared.with(turns, { t => t.leave_alone() })
+    let used = std.sync.Shared.with_mutex(shared, { mut st =>
+        st.come_home(desk, readings)
+        st.absorb(inbox)
+        st.finish_trim(t, move store, move log)?
+    })
+    if !used { throw_away(t.dir) }
 }

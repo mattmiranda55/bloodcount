@@ -1,0 +1,85 @@
+/// Deletes old events while everything else goes on.
+///
+/// The events to keep are copied to a new folder. Column files only ever grow, so what was in them when the copying began
+/// can be read without keeping anyone waiting. The sites are only needed for a moment before that, and for another after
+/// it to add what arrived in the meantime and switch over. A failure or crash at any point leaves the old folder in use;
+/// see `choose_folder`.
+namespace bloodcount
+
+/// One site's old events being deleted.
+pub struct Trim {
+    site: str,
+    /// The site as it was. If its folder or limit has changed since, the copy is of no use.
+    version: u64,
+    keep_days: u64,
+    cutoff: u32,
+    /// Where the events are, and how many there were. More may have been added since.
+    from: str,
+    all: Mark,
+    dicts: Vec<Dict>,
+    /// Where the rest goes.
+    pub dir: str,
+}
+
+/// The first site with events to delete that wasn't tried in the last day.
+pub fn State.trim_due(st: State, now: u32) -> Option<u64> {
+    for i in 0..st.sites.len() {
+        let days = st.sites[i].info.keep_days
+        let age = days.to_u32() * DAY_SECONDS
+        let (events, first) = st.sites[i].read_as ?? (st.sites[i].store.len(), st.sites[i].store.first_ts)
+        if days > 0 && now >= age && events > 0 && first < now - age && st.sites[i].due(now) { return .Some(i) }
+    }
+    .None
+}
+
+/// Gets ready to delete a site's old events. Every site must be at home.
+pub fn State.start_trim(mut st: State, at: u64, now: u32) -> Trim needs { std.sys.Fs } fails { std.sys.IoError } {
+    st.sites[at].tried_trim = now
+    let info = st.sites[at].info.clone()
+    st.sites[at].store.spill(st.sites[at].log.dir)?
+    Trim {
+        site: info.id.clone(), version: info.version, keep_days: info.keep_days, cutoff: now - info.keep_days.to_u32() * DAY_SECONDS,
+        from: st.sites[at].log.dir.clone(), all: st.sites[at].store.kept, dicts: st.sites[at].store.dicts.clone(), dir: st.next_folder(at),
+    }
+}
+
+/// Starts on the first site that needs it.
+pub fn State.next_trim(mut st: State, now: u32) -> Option<Trim> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(at) = st.trim_due(now) else { return .None }
+    .Some(st.start_trim(at, now)?)
+}
+
+/// Copies what is left. Returns `.None` if `stop` was set.
+pub fn Trim.copy_rows(t: Trim, stop: std.sync.WaitFlag) -> Option<(Store, Log)> needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    if std.sys.Fs.exists(t.dir)? { std.sys.Fs.remove_tree(t.dir)? }
+    let cols = Cols.open(t.from, t.all)?
+    defer cols.close()
+    copy_since(t.dicts.view_of(), cols, t.cutoff, t.dir, PACK_AT, stop)?
+}
+
+/// Adds what arrived since `start_trim` and starts using the copy. Every site must be at home. Says whether the copy was
+/// still of use.
+pub fn State.finish_trim(mut st: State, t: Trim, move store: Store, move log: Log) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    st.used_memory = true
+    let .Some(at) = st.find(t.site) else { return false }
+    if st.sites[at].info.version != t.version || st.sites[at].info.keep_days != t.keep_days { return false }
+    let cols = st.sites[at].read()?
+    copy_rest(st.sites[at].store, cols, t.all.events, mut store, mut log)
+    cols.close()
+    st.switch(at, move store, move log)?
+    true
+}
+
+/// The folders that are no longer used, to be thrown away without holding up anyone.
+pub fn State.take_gone(mut st: State) -> Vec<str> {
+    let none: Vec<str> = []
+    std.mem.replace(mut st.gone, move none)
+}
+
+/// Removes a folder that was never used, or isn't any more. If that fails, it is tried again when the site's old events
+/// are next deleted, or when the server starts.
+pub fn throw_away(dir: str) needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? }
+    } catch { std.sys.IoError { .. } => () }
+}

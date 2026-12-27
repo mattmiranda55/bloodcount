@@ -15,7 +15,8 @@ test "a trimmed store is the same as one that never saw the older events" (seed:
         }
         let cols = Cols.of(s)
         defer cols.close()
-        let (kept, _) = copy_since(s, cols, cutoff, "/c$from", 7)?
+        let .Some(made) = copy_since(s.dicts.view_of(), cols, cutoff, "/c$from", 7, std.sync.WaitFlag.new())? else { assert false; return }
+        let (kept, _) = made
         assert dump_kept(mut kept, "/c$from")? == dump_new(fresh)
         // Later events must carry on the same visits.
         for i in 0..5 {
@@ -30,11 +31,26 @@ test "a trimmed store is the same as one that never saw the older events" (seed:
     }
 }
 
-/// Deletes old events with nothing arriving meanwhile.
+/// Deletes old events with nothing arriving meanwhile, the way `delete_old` does. Returns what went wrong.
 fn trim_now(mut st: State, now: u32) -> Vec<str> needs { std.sys.Fs } {
-    let desk = std.sync.Shared.new_mutex(Desk {})
-    defer std.sync.Shared.release_mutex(move desk)
-    st.trim_all(desk, now)
+    let problems: Vec<str> = []
+    try {
+        while st.next_trim(now)? is .Some(t) { end_trim(mut st, t)? }
+    } catch {
+        std.sys.IoError { path, .. } => problems.push(path)
+        Damaged { path, .. } => problems.push(path)
+    }
+    for dir in st.take_gone() { throw_away(dir) }
+    problems
+}
+
+/// Copies what is left and switches to it. Says whether the copy was of use.
+fn end_trim(mut st: State, t: Trim) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    let .Some(made) = t.copy_rows(std.sync.WaitFlag.new())? else { return false }
+    let (store, log) = made
+    let used = st.finish_trim(t, move store, move log)?
+    if !used { throw_away(t.dir) }
+    used
 }
 
 /// Everything the first site holds.
@@ -201,11 +217,12 @@ layer BusyCuts(pack_at: u64): std.sim.CutSweepTarget needs { std.sys.Fs, std.sys
             // One event is with the site but not saved when the question begins, and two come during it.
             arrive(inbox, id, n)
             st.absorb(inbox)
-            let deleting = n == 4
-            st.lend(desk)
+            // The deletion begins before one question and ends after it.
             let made: Option<(Store, Log)> = .None
-            if deleting {
-                made = .Some(try { st.copy_recent(0, START + 2 * DAY_SECONDS)? } catch { Damaged { path, .. } => fail calm(path), std.sys.IoError { path, .. } => fail calm(path) })
+            let trim: Option<Trim> = if n == 4 { .Some(st.start_trim(0, START + 10 * DAY_SECONDS)?) } else { .None }
+            st.lend(desk)
+            if trim is .Some(t) {
+                made = try { t.copy_rows(std.sync.WaitFlag.new())? } catch { Damaged { path, .. } => fail calm(path), std.sys.IoError { path, .. } => fail calm(path) }
             } else {
                 let cols = st.sites[0].read()?
                 cols.close()
@@ -221,9 +238,13 @@ layer BusyCuts(pack_at: u64): std.sim.CutSweepTarget needs { std.sys.Fs, std.sys
             arrive(inbox, id, n + 3)
             let late = st.take_back(desk)
             if late.len() != 2 { fail calm("late") }
-            if made is .Some(m) {
-                let (store, log) = m
-                st.switch(0, move store, move log, late.view_of())?
+            if trim is .Some(t) {
+                // Regular saves went on during the copying, and one event is with the site but not saved.
+                if made is .Some(m) {
+                    let (store, log) = m
+                    if !st.finish_trim(t, move store, move log)? { fail calm("trim") }
+                    for dir in st.take_gone() { throw_away(dir) }
+                }
                 st.sites[0].log.set_pack_at(pack_at)
             }
             st.absorb(inbox)
@@ -309,7 +330,7 @@ test "a failed write while the sites are busy is made good afterwards" {
                 if std.sync.Shared.with_mutex(desk, { mut d => d.logs[0].log.waiting }) > 0 { failed = true }
                 let _ = st.take_back(desk)
             }
-            if !st.trim_all(desk, START + 10 * DAY_SECONDS).is_empty() { failed = true }
+            if !trim_now(mut st, START + 10 * DAY_SECONDS).is_empty() { failed = true }
             if failed { failures += 1 }
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 << 30 })
             assert st.save_all().is_empty()
@@ -364,4 +385,122 @@ test "a power cut soon after a failed write loses nothing that was saved while t
     } }
     // The rest hit a write that `save_late` tried, or came after the last one.
     assert failures > 300
+}
+
+/// A site with ten events over ten days, of which four are to be kept.
+fn four_to_keep() -> State needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Damaged } {
+    let st = open_state("/data")?
+    ten_days(mut st)?
+    st.keep(0, 4)?
+    st
+}
+
+test "events that arrive while old ones are deleted are kept, as if the old ones had never been there" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let st = four_to_keep()?
+        // Several visits and new texts, saved and packed while the copying goes on.
+        let more: Vec<Hit> = []
+        for i in 0..40 {
+            let h = sample(i)
+            h.ts = START + 9 * DAY_SECONDS + i.to_u32() * 300
+            h.visitor = i % 7
+            h.texts[PAGE] = "/new/$i"
+            h.texts[SOURCE] = "from-${i % 5}"
+            more.push(h)
+        }
+        let trim = st.start_trim(0, START + 10 * DAY_SECONDS)?
+        for h in more {
+            st.sites[0].record(h)
+            st.sites[0].save()?
+        }
+        assert end_trim(mut st, trim)?
+        let fresh = Store.new(5)
+        for i in 6..10 {
+            let h = sample(i)
+            h.ts = START + i.to_u32() * DAY_SECONDS
+            fresh.add(h)
+        }
+        for h in more { fresh.add(h) }
+        assert st.sites[0].store.len() == 44
+        assert held(mut st)? == dump_new(fresh)
+        assert st.save_all().is_empty()
+        let again = open_state("/data")?
+        assert held(mut again)? == dump_new(fresh)
+    }
+}
+
+test "a question that reads a site while its old events are copied sees all of them" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let st = four_to_keep()?
+        let cols = st.sites[0].read()?
+        defer cols.close()
+        let trim = st.start_trim(0, START + 10 * DAY_SECONDS)?
+        assert end_trim(mut st, trim)?
+        assert cols.all.events == 10
+        for i in 0..10 { assert cell(cols.col(C_TS), i) == START + i.to_u32() * DAY_SECONDS }
+        assert st.sites[0].store.len() == 4
+    }
+}
+
+fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? { names.push(e.name.clone()) }
+    names
+}
+
+test "deleting old events is given up if the site or its limit changes meanwhile" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let now = START + 10 * DAY_SECONDS
+        let st = four_to_keep()?
+        let id = st.sites[0].info.id.clone()
+        // The owner decides to keep everything after all.
+        let trim = st.start_trim(0, now)?
+        st.keep(0, 0)?
+        assert !end_trim(mut st, trim)?
+        assert st.sites[0].store.len() == 10
+        assert !std.sys.Fs.exists("/data/site-$id.1")?
+        assert st.trim_due(now).is_none()
+        // A new limit acts at once, although the last try was today.
+        let trim = { st.keep(0, 4)?; st.start_trim(0, now)? }
+        st.keep(0, 6)?
+        assert !end_trim(mut st, trim)?
+        assert trim_now(mut st, now).is_empty()
+        assert st.sites[0].store.len() == 6
+        // Other settings don't get in the way, and aren't lost.
+        st.keep(0, 4)?
+        let trim = st.start_trim(0, now)?
+        st.set_shared(0, true)?
+        assert end_trim(mut st, trim)?
+        assert st.sites[0].store.len() == 4 && !st.sites[0].info.share.is_empty()
+        for dir in st.take_gone() { throw_away(dir) }
+        // Nothing of a deleted site may stay behind, also not when another has taken its place in the list.
+        st.keep(0, 2)?
+        let other = st.create("Other", "")?.id
+        let trim = st.start_trim(0, now)?
+        let .Some(made) = trim.copy_rows(std.sync.WaitFlag.new())? else { assert false; return }
+        st.delete(0)?
+        let (store, log) = made
+        assert !st.finish_trim(trim, move store, move log)?
+        assert names_in("/data")? == ["site-$other", "sites.json"]
+        // The same if it goes before the copying has begun.
+        let gone = trim.copy_rows(std.sync.WaitFlag.new()) catch { std.sys.IoError { .. } => .None, Damaged { .. } => .None }
+        assert gone.is_none()
+        assert st.sites[0].info.id == other && st.sites[0].store.len() == 0
+        assert names_in("/data")? == ["site-$other", "sites.json"]
+    }
+}
+
+test "stopping the server gives up on deleting old events" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let st = four_to_keep()?
+        let trim = st.start_trim(0, START + 10 * DAY_SECONDS)?
+        let stop = std.sync.WaitFlag.new()
+        stop.notify_all()
+        // Whether to stop is only checked now and then, so with this few events it may finish first.
+        let _ = trim.copy_rows(stop)?
+        let again = open_state("/data")?
+        assert again.sites[0].store.len() == 10
+        assert trim_now(mut again, START + 10 * DAY_SECONDS).is_empty()
+        assert again.sites[0].store.len() == 4
+    }
 }

@@ -41,10 +41,6 @@ Set `BLOODCOUNT_PASSWORD`, run `./bloodcount serve --public`, and put Caddy or C
 proxy also has to pass on each visitor's address, in `X-Forwarded-For` or `CF-Connecting-IP`; without one, visitors who
 use the same browser are counted as one person.
 
-On Linux, start it with `MALLOC_ARENA_MAX=2` set. Otherwise every thread keeps memory it no longer needs. With 10 million
-events and four 90-day questions at a time, that took it from 348 to 175 MB while busy and from 237 to 27 MB once quiet,
-at the same speed.
-
 **Share links:** under Set up, a site can get a link that shows its numbers without the password. People with the link
 can't change anything or see other sites, and turning it off stops it at once. All share links together get at most a
 quarter of the server's time, after a burst of 3 seconds, so nobody with a link can keep you from your own dashboard. If
@@ -63,7 +59,8 @@ one is used that hard, everyone looking at a shared page has to wait for their n
   or the deletion of old events is running, then packed into permanent column files. The tests cut the power before and
   after every disk write and check that no saved event is lost or counted twice.
 - **Old events:** each site can keep everything or only the last 30 days to 2 years. Deleting old events also happens
-  in a way that a power cut can't leave half done.
+  in a way that a power cut can't leave half done, and while the dashboard keeps working. With 10 million events, a
+  quick question took at most 44 ms during it.
 - **Side by side:** up to four questions are answered at once, so a quick look at today doesn't wait for someone's 90
   days. While others are running, an answer can miss the last few seconds of events. Each needs its own memory.
 - **Shared answers:** people looking at the same dashboard share one answer, which is used again for ten times as long as

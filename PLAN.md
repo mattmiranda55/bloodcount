@@ -45,15 +45,18 @@ of concept, and Umami (JavaScript on Postgres) is the one to beat. It replaces a
     nobody is, and keep new questions out while they wait. Questions join others for at most 2 s before that happens.
 15. People who ask the same share an answer: done. Ranges that end "now" count as the same if they end within 10 s of each
     other. An answer can be up to 5 s old, on top of the 2 s in stage 14.
+16. Less memory on Linux: done. The C library kept freed memory for each thread, and the program now tells it not to. After
+    four 90-day questions at a time about 10 million events, 237 MB once quiet became 36 MB.
+17. Deleting old events holds nobody up: done. The rest is copied from the column files, which only ever grow, while
+    everything goes on. With 10 million events, the longest wait for a quick question went from 1.5 s to 0.04 s.
 
 ## Known gaps
 
 - Share links have one limit between them, so someone who overuses one slows the shared pages of every site.
 - Goals follow a visitor across visits, but not past the change of visitor numbers every 30 days.
 - macOS keeps some of the memory a large query freed even after the server hands it back. On Linux nearly
-  all of it goes back, but only with `MALLOC_ARENA_MAX=2`, which the program can't set for itself yet.
+  all of it goes back.
 - Every distinct page, source and so on stays in memory for good.
 - Data from before events moved to column files can't be read, and is refused.
 - Answers are shared only between people in the same time zone, because their days start at the same moment.
-- Queries wait for the daily deletion of old events, which takes about 1 s with 50 million events.
 - The web server package doesn't give handlers the visitor's address, so a proxy has to supply it.

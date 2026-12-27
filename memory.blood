@@ -1,0 +1,24 @@
+/// Keeps memory use low on Linux.
+///
+/// The C library there gives threads their own stores of memory, up to eight for each core, and each keeps much of what
+/// was freed in it. After a few large questions that adds up to hundreds of megabytes. Sharing two stores avoids it.
+namespace bloodcount
+
+extern service CLibrary {
+    @target(os: "linux") priv fn dlsym(from: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    @target(os: "linux") @indirect priv fn call_mallopt(at: u64, option: i32, value: i32) -> i32;
+}
+
+/// `M_ARENA_MAX` in glibc's malloc.h.
+const M_ARENA_MAX: i32 = -8
+
+/// Limits the C library to two stores of memory, unless whoever starts the program chose something else. Call this before
+/// there are other threads. Says whether it worked.
+pub fn share_memory() -> bool needs { std.sys.Env, CLibrary } {
+    if std.os.target() is .Linux {
+        if std.sys.Env.var("MALLOC_ARENA_MAX").is_some() || std.sys.Env.var("GLIBC_TUNABLES").is_some() { return false }
+        // Looked up while running, because other C libraries don't have it.
+        let at = CLibrary.dlsym(0, c"mallopt")
+        at != 0 && CLibrary.call_mallopt(at, M_ARENA_MAX, 2) == 1
+    } else { false }
+}

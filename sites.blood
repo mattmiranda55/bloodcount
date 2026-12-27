@@ -20,14 +20,14 @@ pub struct Site {
     pub store: Store,
     pub log: Log,
     /// When old events were last deleted, or 0.
-    tried_trim: u32 = 0,
+    pub tried_trim: u32 = 0,
     /// The switch to a new folder isn't certain to survive a crash yet, so nothing may be saved to it.
-    unsettled: bool = false,
+    pub unsettled: bool = false,
     /// Set while questions read the store elsewhere: how many events it has, and when the first was.
     pub read_as: Option<(u64, u32)> = .None,
 }
 
-priv fn Site.due(site: Site, now: u32) -> bool { site.tried_trim == 0 || now - site.tried_trim >= DAY_SECONDS }
+pub fn Site.due(site: Site, now: u32) -> bool { site.tried_trim == 0 || now - site.tried_trim >= DAY_SECONDS }
 
 pub fn Site.record(mut site: Site, h: Hit) { record(mut site.store, mut site.log, h) }
 
@@ -53,7 +53,7 @@ pub struct Inbox {
     pub hits: Vec<Arrival>,
 }
 
-/// Where the sites' logs are while a question or the deletion of old events keeps the sites busy, so that new events can
+/// Where the sites' logs are while questions keep the sites busy, so that new events can
 /// still be saved. Lock the state first, then this, then the inbox. This lock is held while the disk works, so whoever
 /// receives events must never need it.
 ///
@@ -111,6 +111,8 @@ pub struct State {
     pub links: Allowance = Allowance {},
     /// Goes up with every change to a site or its settings.
     pub changes: u64 = 0,
+    /// Folders nothing uses any more, still to be removed. The next start does that too.
+    pub gone: Vec<str> = [],
     /// When the sites were lent out to questions, if they are.
     pub lent_at: Option<u64> = .None,
     /// Problems from the last upkeep.
@@ -309,12 +311,15 @@ pub fn State.create(mut st: State, name: str, domain: str) -> SiteInfo needs { s
 /// Takes the site off the list first, so a crash can leave unused files but never a listed site without its data.
 pub fn State.delete(mut st: State, at: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let info = st.sites[at].info.clone()
+    let next = st.next_folder(at)
     write_list(st.dir, st.sites.view_of(), info.id)?
     let _ = st.sites.remove(at) ?? return
     std.sys.Fs.remove_tree(site_dir(st.dir, info))?
+    // Its old events may be being deleted right now.
+    throw_away(next)
 }
 
-/// Sets how long a site keeps its events. The next `trim_all` acts on it.
+/// Sets how long a site keeps its events. The next `start_trim` acts on it.
 pub fn State.keep(mut st: State, at: u64, days: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let next = st.sites[at].info.clone()
     next.keep_days = days
@@ -366,42 +371,6 @@ priv fn State.change(mut st: State, at: u64, move next: SiteInfo) needs { std.sy
     }
 }
 
-/// Deletes events past their site's limit. Runs at most about once a day per site, so events go up to a day late.
-pub fn State.trim_all(mut st: State, desk: std.sync.Shared<std.sync.Mutex<Desk>>, now: u32) -> Vec<str> needs { std.sys.Fs } {
-    let problems: Vec<str> = []
-    for i in 0..st.sites.len() {
-        let days = st.sites[i].info.keep_days
-        let age = days.to_u32() * DAY_SECONDS
-        if days == 0 || now < age || st.sites[i].store.len() == 0 { continue }
-        if st.sites[i].store.first_ts >= now - age || !st.sites[i].due(now) { continue }
-        st.sites[i].tried_trim = now
-        st.used_memory = true
-        st.trim(i, now - age, desk) catch {
-            std.sys.IoError { path, .. } => problems.push("could not delete old events: $path")
-            Damaged { path, .. } => problems.push("could not delete old events: $path is damaged")
-        }
-    }
-    problems
-}
-
-/// Writes what is left to a new folder, lists it, then retires the old one. A failure or crash at any point leaves the
-/// old folder in use; see `choose_folder`.
-priv fn State.trim(mut st: State, at: u64, cutoff: u32, desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
-    st.lend(desk)
-    let (store, log) = st.copy_recent(at, cutoff) catch {
-        std.sys.IoError { path, kind } => {
-            let _ = st.take_back(desk)
-            fail std.sys.IoError { path, kind }
-        }
-        Damaged { path, why } => {
-            let _ = st.take_back(desk)
-            fail Damaged { path, why }
-        }
-    }
-    let late = st.take_back(desk)
-    st.switch(at, move store, move log, late.view_of())?
-}
-
 /// The version after a site's current one, which lives in another folder.
 priv fn State.next_version(st: State, at: u64) -> SiteInfo {
     let next = st.sites[at].info.clone()
@@ -409,32 +378,13 @@ priv fn State.next_version(st: State, at: u64) -> SiteInfo {
     next
 }
 
-/// Copies what is left to a new folder.
-pub fn State.copy_recent(mut st: State, at: u64, cutoff: u32) -> (Store, Log) needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
-    let dir = site_dir(st.dir, st.next_version(at))
-    if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? }
-    let cols = st.sites[at].read()?
-    let made = try { copy_since(st.sites[at].store, cols, cutoff, dir, PACK_AT)? } catch {
-        std.sys.IoError { path, kind } => {
-            cols.close()
-            fail std.sys.IoError { path, kind }
-        }
-        Damaged { path, why } => {
-            cols.close()
-            fail Damaged { path, why }
-        }
-    }
-    cols.close()
-    made
-}
+/// The folder a site moves to next.
+pub fn State.next_folder(st: State, at: u64) -> str { site_dir(st.dir, st.next_version(at)) }
 
-/// Starts using the new folder. `late` holds the events that arrived during the copying, which are only in the old one.
-pub fn State.switch(mut st: State, at: u64, move store: Store, move log: Log, late: [Arrival]) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Starts using the new folder, which must hold everything it should.
+pub fn State.switch(mut st: State, at: u64, move store: Store, move log: Log) needs { std.sys.Fs } fails { std.sys.IoError } {
     let was = st.sites[at].info.clone()
     let next = st.next_version(at)
-    for a in late {
-        if a.site == was.id { record(mut store, mut log, a.hit) }
-    }
     save(mut store, mut log)?
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(st.dir))?
     st.sites[at].info = next.clone()
@@ -453,14 +403,13 @@ pub fn State.switch(mut st: State, at: u64, move store: Store, move log: Log, la
     st.settle(at)?
 }
 
-/// Makes sure the old folder has lost its name for good, then removes it.
+/// Makes sure the old folder has lost its name for good. Whoever deletes old events removes it later.
 priv fn State.settle(mut st: State, at: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(st.dir))?
     st.sites[at].unsettled = false
     let old = st.sites[at].info.clone()
     old.version -= 1
-    // If this fails, the next start removes it.
-    std.sys.Fs.remove_tree("${site_dir(st.dir, old)}.gone") catch { std.sys.IoError { .. } => () }
+    st.gone.push("${site_dir(st.dir, old)}.gone")
 }
 
 /// Saves every site with new events. Returns a message for each that failed; those are retried next time.
@@ -475,11 +424,10 @@ pub fn State.save_all(mut st: State) -> Vec<str> needs { std.sys.Fs } {
     problems
 }
 
-/// What the server does a few times a second: saves new events and deletes old ones. Returns only new problems, because
+/// What the server does a few times a second: saves new events. Returns only new problems, because
 /// one like a full disk would otherwise be reported several times a second.
-pub fn State.upkeep(mut st: State, desk: std.sync.Shared<std.sync.Mutex<Desk>>, now: u32) -> Vec<str> needs { std.sys.Fs } {
+pub fn State.upkeep(mut st: State) -> Vec<str> needs { std.sys.Fs } {
     let problems = st.save_all()
-    for p in st.trim_all(desk, now) { problems.push(p.clone()) }
     let fresh: Vec<str> = []
     for p in problems {
         if !st.reported.contains(p) { fresh.push(p.clone()) }

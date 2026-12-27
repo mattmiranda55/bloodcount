@@ -4,6 +4,7 @@ Package {
     entry: "bloodcount.main"
     toolchain: "0.0.24"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: .Some { value: Ffi { symbols: ["dlsym", "@indirect"] } }
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
