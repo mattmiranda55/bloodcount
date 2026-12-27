@@ -1,0 +1,41 @@
+{
+  "charts": [
+    {
+      "file": "dashboard", "show": "time", "title": "Opening a 90-day dashboard with 10 million events",
+      "about": ["Time until every number is there. Shorter is better."],
+      "groups": [
+        { "name": "First time", "bars": [["GoatCounter", 65.5], ["Matomo", 199.4], ["Bloodcount", 318.8], ["Plausible", 905.1], ["Umami, ClickHouse", 1426]] },
+        { "name": "After that", "bars": [["Matomo", 78.5], ["Bloodcount", 79.5], ["GoatCounter", 125.5], ["Plausible", 890.3], ["Umami, ClickHouse", 1426]] }
+      ],
+      "notes": [
+        "Umami on PostgreSQL took 33 s and is left out so the others can be told apart. Umami’s two times weren’t measured separately.",
+        "GoatCounter and Matomo read totals prepared earlier. Matomo spent 236 s preparing these, and shows nothing newer than its last run.",
+        "GoatCounter keeps only totals per page, so it can’t count a site’s visitors, filter by country, or show goals or journeys."
+      ]
+    },
+    {
+      "file": "filter", "show": "time", "title": "The same dashboard for visitors from one country",
+      "about": ["30 days, 10 million events, asked for the first time. Shorter is better."],
+      "groups": [{ "bars": [["Bloodcount", 132.2], ["Plausible", 323.8], ["Umami, ClickHouse", 335.7], ["Umami, PostgreSQL", 6066], ["Matomo", 19081.7]] }],
+      "notes": [
+        "GoatCounter can’t do this. Matomo keeps the result, so asking again takes 69 ms, and it can prepare filters that were saved beforehand.",
+        "For Umami this is the middle of seven runs, because its first time wasn’t measured separately."
+      ]
+    },
+    {
+      "file": "intake", "show": "rate", "title": "Page views received per second",
+      "about": ["64 connections for 15 seconds, on one 4-core machine that also sends them. Longer is better."],
+      "groups": [{ "bars": [["Bloodcount", 127598], ["GoatCounter", 29499], ["Plausible", 7399], ["Umami, Kafka, 4 processes", 1098], ["Umami, Kafka", 477], ["Umami, PostgreSQL", 341], ["Matomo", 140], ["Umami, ClickHouse", 128]] }],
+      "notes": [
+        "Umami with Kafka also stores in ClickHouse. GoatCounter adds page views to totals instead of keeping each one.",
+        "Everything a platform needs ran on the same 4 cores, so Kafka and the databases would do better on machines of their own."
+      ]
+    },
+    {
+      "file": "disk", "show": "size", "title": "Disk space for 10 million events",
+      "about": ["Shorter is better."],
+      "groups": [{ "bars": [["Bloodcount", 0.29], ["Plausible", 0.30], ["GoatCounter", 1.01], ["Umami, ClickHouse", 1.6], ["Matomo", 2.5], ["Umami, PostgreSQL", 9.1]] }],
+      "notes": ["GoatCounter’s is for totals only. Matomo’s leaves out its prepared reports. Plausible’s and Matomo’s are shares of tables that held two sites."]
+    }
+  ]
+}

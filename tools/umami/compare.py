@@ -12,17 +12,19 @@ not, so its visitors, visits and bounces are a little lower. PostgreSQL must use
 A goal, a funnel and returning visitors are checked as well, using the goals that `bloodcount demo` sets up. Umami only
 follows a funnel for a limited time, so it is given longer than the range. It looks at the first events of a visit
 for a journey, repeats included, while Bloodcount skips repeats first, so journeys are timed but not compared.
+Set COUNTRY=US to see only visits from there, without the reports.
 With ClickHouse, Umami estimates most visitor counts, so those can be about 1% off.
 Each time is the middle of several runs after two warm-up runs. Bloodcount keeps what it found about months that have ended,
 so the time for its very first answer is shown as well. Restart it before each run, or that isn't a first answer.
 """
-import http.client, json, statistics, sys, threading, time
+import http.client, json, os, statistics, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlencode, urlparse
 
 blood, site, umami, slug = urlparse(sys.argv[1]), sys.argv[2], urlparse(sys.argv[3]), sys.argv[4]
 RANGES = [int(d) for d in sys.argv[5:]] or [1, 7, 30, 90]
 RUNS = 7
+COUNTRY = os.environ.get("COUNTRY", "")
 local = threading.local()
 
 
@@ -49,7 +51,7 @@ pool = ThreadPoolExecutor(6)
 
 def umami_page(start, end):
     base = f"/api/websites/{share['websiteId']}/"
-    span = {"startAt": start * 1000, "endAt": end * 1000 - 1, "unit": "day", "timezone": "UTC"}
+    span = {"startAt": start * 1000, "endAt": end * 1000 - 1, "unit": "day", "timezone": "UTC", **({"country": COUNTRY} if COUNTRY else {})}
     paths = {"stats": "stats", "pageviews": "pageviews", "week": "sessions/weekly"}
     asks = {k: base + p + "?" + urlencode(span) for k, p in paths.items()}
     for kind in ("path", "referrer", "browser", "country"):
@@ -69,7 +71,7 @@ def blood_page(start, end, days):
     times_asked += 1
     began = time.perf_counter()
     points = [start + i * 86400 for i in range(days)]
-    a = ask(blood, "POST", f"/api/stats/{site}", {"points": points, "to": end, "before": start - (end - start) - times_asked * 60, "limit": 50, "journey": 3})
+    a = ask(blood, "POST", f"/api/stats/{site}", {"points": points, "to": end, "before": start - (end - start) - times_asked * 60, "limit": 50, "journey": 3, "filters": [{"by": "country", "value": COUNTRY}] if COUNTRY else []})
     return (time.perf_counter() - began) * 1000, a
 
 
@@ -130,9 +132,10 @@ for days in RANGES:
     pairs = pairs[:1] + [(k, x, daily[i] if i < len(daily) else 0) for i, (k, x, _) in enumerate(pairs[1:])]
     top = {r["name"]: r["visitors"] for r in a["now"]["panels"][0]}
     pairs += [(r["x"], top.get(r["x"], 0), int(r["y"])) for r in b["path"][:10]]
-    found, more = reports(a, end - days * 86400, end, days)
+    found, more = ([], []) if COUNTRY else reports(a, end - days * 86400, end, days)
     pairs += more
-    print("            Umami's reports: " + ", ".join(f"{name} {ms:,.0f} ms" for name, ms in found))
+    if found:
+        print("            Umami's reports: " + ", ".join(f"{name} {ms:,.0f} ms" for name, ms in found))
     off = [f"{k}: {x:,} and {y:,}" for k, x, y in pairs if x != y]
     print(f"            {len(pairs) - len(off)} of {len(pairs)} numbers match" + (". Different: " + "; ".join(off[:12]) if off else "") + ". Counted differently: "
         + ", ".join(f"{k} {t[k]:,} and {int(u[k]):,}" for k in ("visitors", "visits", "bounces")))

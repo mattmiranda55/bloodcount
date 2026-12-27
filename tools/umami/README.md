@@ -23,3 +23,6 @@ Loads the same events into both and times the same dashboard.
    ```sh
    python3 tools/umami/compare.py http://localhost:4700 SITE_ID http://localhost:3000 bench1
    ```
+6. To receive events through Kafka, create the topic `event`, run `kafka.sql` in ClickHouse, and start Umami with
+   `KAFKA_URL=kafka://127.0.0.1:9092` and `KAFKA_BROKER=127.0.0.1:9092`. Measure with `../others/intake.lua`. After a restart
+   of Kafka it can take a minute before events arrive in ClickHouse again.

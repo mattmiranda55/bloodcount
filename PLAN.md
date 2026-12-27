@@ -57,6 +57,10 @@ of concept, and Umami (JavaScript on Postgres) is the one to beat. It replaces a
     visitors get new numbers, and what is found in a finished piece is kept in memory. With 10 million events, asking
     again takes 93 instead of 317 ms for 90 days, and 49 instead of 328 ms for a year. The newest piece is always read again,
     and so is the last page of visits that could still go on.
+20. CSV download, comparing with a year earlier, and tracking links and downloads: done. They run in the browser, and times for
+    7, 30 and 90 days stayed the same.
+21. Comparing with Plausible, Matomo, GoatCounter and Umami with Kafka: done, in `tools/others`. Platforms that prepare
+    totals beforehand are as fast or faster for a plain overview, and slow or unable to answer anything else.
 
 ## Known gaps
 
