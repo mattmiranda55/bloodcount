@@ -14,7 +14,7 @@ follows a funnel for a limited time, so it is given longer than the range. It lo
 for a journey, repeats included, while Bloodcount skips repeats first, so journeys are timed but not compared.
 With ClickHouse, Umami estimates most visitor counts, so those can be about 1% off.
 Each time is the middle of several runs after two warm-up runs. Bloodcount keeps what it found about months that have ended,
-so these are its times for a range that was asked about before. The README has those for a first time.
+so the time for its very first answer is shown as well. Restart it before each run, or that isn't a first answer.
 """
 import http.client, json, statistics, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
@@ -119,9 +119,10 @@ def middle(page, *args, runs=RUNS):
 # Whole days in UTC, ending last midnight, so both cut the days in the same places.
 end = int(time.time()) // 86400 * 86400
 for days in RANGES:
+    first, _ = blood_page(end - days * 86400, end, days)
     ours, a = middle(blood_page, end - days * 86400, end, days)
     theirs, b = middle(umami_page, end - days * 86400, end)
-    print(f"{days:>4} days   Bloodcount {ours:8.1f} ms   Umami {theirs:9.1f} ms   {theirs / ours:5.0f} times")
+    print(f"{days:>4} days   Bloodcount {first:8.1f} ms at first, then {ours:8.1f} ms   Umami {theirs:9.1f} ms   {theirs / first:5.0f} and {theirs / ours:5.0f} times")
     t, u = a["now"]["totals"], b["stats"]
     pairs = [("views", t["views"], int(u["pageviews"]))]
     pairs += [(f"views on day {i + 1}", p["views"], 0) for i, p in enumerate(a["now"]["points"])]
