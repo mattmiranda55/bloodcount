@@ -108,37 +108,41 @@ On a real Vue site the script made no measurable difference to page load, even w
 ### Next to Umami
 
 The same made-up events in Bloodcount and in [Umami](https://github.com/umami-software/umami) 3.5.1 with PostgreSQL 18,
-on the same Mac. Page views, views per day, visitors per page, goals and funnels matched exactly, and so did returning
-visitors where both follow the same people.
+on the same Linux cloud computer with 4 cores at 2.1 GHz and 16 GB. It is much slower than the Mac above, so don't compare
+these times with those. Page views, views per day, visitors per page, goals and funnels matched exactly, and so did
+returning visitors where both follow the same people.
 
 | | Bloodcount | Umami | |
 |---|---|---|---|
-| 30-day dashboard, 1 million events | 14 ms | 755 ms | 54 times |
-| 7-day dashboard, 10 million events | 21 ms | 1,642 ms | 80 times |
-| 30-day dashboard, 10 million events | 38 ms | 7,517 ms | 196 times |
-| Events received a second, 64 connections | 184,000 | 2,500 | 75 times |
-| Disk for 10 million events | 0.28 GB | about 8.8 GB | 32 times |
+| 7-day dashboard, 1 million events | 14 ms | 302 ms | 22 times |
+| 30-day dashboard, 1 million events | 37 ms | 1,091 ms | 30 times |
+| 90-day dashboard, 1 million events | 58 ms | 2,489 ms | 43 times |
+| 7-day dashboard, 10 million events | 51 ms | 2,409 ms | 47 times |
+| 30-day dashboard, 10 million events | 157 ms | 10,350 ms | 66 times |
+| Events received a second, 64 connections | about 96,000 | about 400 | 240 times |
+| Disk for 10 million events | 0.29 GB | 9.1 GB | 31 times |
 
 Bloodcount's times are for its whole page. Umami's are for its overview page, which doesn't have goals, returning
 visitors or journeys. Those are separate reports, with these times for 30 days of 10 million events:
 
 | Umami report | Time |
 |---|---|
-| Goal with one step | 283 ms |
-| Funnel with two exact steps | 154 ms |
-| Funnel with three steps, two of them broad | 1,638 ms |
-| Returning visitors | 5,893 ms |
-| Journeys with three steps | 5,076 ms |
+| Goal with one step | 531 ms |
+| Funnel with two exact steps | 427 ms |
+| Funnel with three steps, two of them broad | 3,637 ms |
+| Returning visitors | 10,641 ms |
+| Journeys with three steps | 8,117 ms |
 
 What to keep in mind:
 
-- These were timed when Bloodcount still held every event in memory. Reading them from disk made little difference to
-  its times or intake.
+- Bloodcount works out each of these answers afresh here. Asked the same again within a few seconds, it takes about 1 ms.
 - Umami does more: revenue, session replay, heatmaps, teams and so on. It also stores more about each event, and its
   indexes, most of its disk use, serve those features too.
-- Memory isn't in the table because PostgreSQL uses what it is given. Here that was between 2.5 and 6.2 GB while busy,
-  against 0.15 GB for Bloodcount after a 90-day question.
-- PostgreSQL was given 4 GB of cache and more parallel workers than usual. Umami ran as one process, and can run as several.
+- Memory isn't in the table because PostgreSQL uses what it is given, here 4 GB of cache, and Umami itself took about
+  0.5 GB. Bloodcount used 80 MB after 90-day questions about 10 million events.
+- PostgreSQL had the settings in `tools/umami/tune.sql`. Fewer parallel workers, to suit 4 cores, made about 4% difference.
+- Umami ran as one process, which uses one core to receive events. Four at once received about 840 a second. Its events
+  carried the token its own script sends, which saves it some work.
 - Umami can use ClickHouse for large sites, which should be much faster than PostgreSQL. That wasn't tested.
 - Umami saves each event before it replies. Bloodcount replies first and saves about 0.2 seconds later.
 
