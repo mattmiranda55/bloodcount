@@ -14,8 +14,8 @@ follows a funnel for a limited time, so it is given longer than the range. It lo
 for a journey, repeats included, while Bloodcount skips repeats first, so journeys are timed but not compared.
 Set COUNTRY=US to see only visits from there, without the reports.
 With ClickHouse, Umami estimates most visitor counts, so those can be about 1% off.
-Each time is the middle of several runs after two warm-up runs. Bloodcount keeps what it found about months that have ended,
-so the time for its very first answer is shown as well. Restart it before each run, or that isn't a first answer.
+The first time a range is asked for is shown, and then the middle of several more runs after two to warm up. Restart Bloodcount
+before each run, or its first isn't a first answer. RUNS=3 takes fewer runs, and REPORTS=no leaves out the separate reports.
 """
 import http.client, json, os, statistics, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
@@ -23,7 +23,8 @@ from urllib.parse import urlencode, urlparse
 
 blood, site, umami, slug = urlparse(sys.argv[1]), sys.argv[2], urlparse(sys.argv[3]), sys.argv[4]
 RANGES = [int(d) for d in sys.argv[5:]] or [1, 7, 30, 90]
-RUNS = 7
+RUNS = int(os.environ.get("RUNS", 7))
+REPORTS = os.environ.get("REPORTS", "yes") == "yes"
 COUNTRY = os.environ.get("COUNTRY", "")
 local = threading.local()
 
@@ -123,8 +124,9 @@ end = int(time.time()) // 86400 * 86400
 for days in RANGES:
     first, _ = blood_page(end - days * 86400, end, days)
     ours, a = middle(blood_page, end - days * 86400, end, days)
+    slow, _ = umami_page(end - days * 86400, end)
     theirs, b = middle(umami_page, end - days * 86400, end)
-    print(f"{days:>4} days   Bloodcount {first:8.1f} ms at first, then {ours:8.1f} ms   Umami {theirs:9.1f} ms   {theirs / first:5.0f} and {theirs / ours:5.0f} times")
+    print(f"{days:>4} days   Bloodcount {first:8.1f} ms at first, then {ours:8.1f} ms   Umami {slow:9.1f} ms at first, then {theirs:9.1f} ms   {slow / first:5.0f} and {theirs / ours:5.0f} times")
     t, u = a["now"]["totals"], b["stats"]
     pairs = [("views", t["views"], int(u["pageviews"]))]
     pairs += [(f"views on day {i + 1}", p["views"], 0) for i, p in enumerate(a["now"]["points"])]
@@ -132,7 +134,7 @@ for days in RANGES:
     pairs = pairs[:1] + [(k, x, daily[i] if i < len(daily) else 0) for i, (k, x, _) in enumerate(pairs[1:])]
     top = {r["name"]: r["visitors"] for r in a["now"]["panels"][0]}
     pairs += [(r["x"], top.get(r["x"], 0), int(r["y"])) for r in b["path"][:10]]
-    found, more = ([], []) if COUNTRY else reports(a, end - days * 86400, end, days)
+    found, more = ([], []) if COUNTRY or not REPORTS else reports(a, end - days * 86400, end, days)
     pairs += more
     if found:
         print("            Umami's reports: " + ", ".join(f"{name} {ms:,.0f} ms" for name, ms in found))
