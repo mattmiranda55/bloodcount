@@ -15,7 +15,7 @@ pub struct Journeys {
 pub const LONGEST_JOURNEY: u64 = 5
 
 /// The first steps of a visit. A step is a page or event code times two, plus one for events. Unused ones stay 0.
-@derive(Copy, Eq, std.Hash)
+@derive(Copy, Eq)
 struct Trail { ab: u64 = 0, cd: u64 = 0, e: u32 = 0, len: u32 = 0 }
 
 @inline
@@ -43,11 +43,42 @@ priv fn busier(a: (Trail, u32), b: (Trail, u32)) -> bool {
 
 const PILES: u64 = 16
 
-/// The full trails whose hash falls in one of `PILES` ranges.
-struct Pile { counts: Map<Trail, u32>, total: u64 }
+/// The full trails whose hash falls in one of `PILES` ranges. A table twice as large as it has to be, where a trail is at
+/// the first free place after the one its hash gives.
+struct Pile { slots: Vec<(Trail, u32)>, used: u64, total: u64 }
 
 @inline
-priv fn Trail.pile(t: Trail) -> u64 { std.hash.wymix(t.ab ^ 0x9E3779B97F4A7C15, t.cd ^ t.e.to_u64() ^ 0xD6E8FEB86659FD93) >> 60 }
+priv fn Trail.hash_of(t: Trail) -> u64 { std.hash.wymix(t.ab ^ 0x9E3779B97F4A7C15, t.cd ^ t.e.to_u64() ^ 0xD6E8FEB86659FD93) }
+
+@inline
+priv fn Trail.pile(t: Trail) -> u64 { t.hash_of() >> 60 }
+
+fn Pile.new() -> Pile { Pile { slots: Vec.filled(256, (Trail {}, 0u32)), used: 0, total: 0 } }
+
+/// Counts a trail `n` times.
+@inline
+fn Pile.add(mut p: Pile, t: Trail, n: u32) {
+    let mask = p.slots.len() - 1
+    let at = t.hash_of() & mask
+    while p.slots[at].1 != 0 {
+        if p.slots[at].0 == t {
+            p.slots[at].1 += n
+            return
+        }
+        at = (at + 1) & mask
+    }
+    p.slots[at] = (t, n)
+    p.used += 1
+    if p.used * 2 > p.slots.len() { p.grow() }
+}
+
+@cold
+priv fn Pile.grow(mut p: Pile) {
+    let empty: Vec<(Trail, u32)> = Vec.filled(p.slots.len() * 2, (Trail {}, 0u32))
+    let old = std.mem.replace(mut p.slots, move empty)
+    p.used = 0
+    for x in old { if x.1 != 0 { p.add(x.0, x.1) } }
+}
 
 /// The full trails of some visits, a pile at a time: pile `p` gets `trails[ends[p]..ends[p + 1]]`.
 struct Sorted { trails: Vec<Trail>, ends: Vec<u64> }
@@ -78,7 +109,7 @@ pub fn journeys(s: Store, c: Cols, from: u32, to: u32, filters: [Filter], length
     let (visit_of, page, event_of) = (c.col(C_VISIT), c.col(C_PAGE), c.col(C_EVENT))
     let ranges = std.tasks.par_map_dynamic(rows, 1) { r => range_of(visit_of, r.0, r.1) }
     let piles: Vec<Pile> = []
-    for _ in 0..PILES { piles.push(Pile { counts: Map.new(), total: 0 }) }
+    for _ in 0..PILES { piles.push(Pile.new()) }
     let visits = chunks(span.base, span.base + span.visits, grain.visits / 2 + 1)
     let at: u64 = 0
     while at < visits.len() {
@@ -102,8 +133,7 @@ pub fn journeys(s: Store, c: Cols, from: u32, to: u32, filters: [Filter], length
         std.tasks.par_for_chunks_mut(mut piles, 1) { h, mut one =>
             for d in dealt {
                 for t in d.trails.view_of()[d.ends[h]..d.ends[h + 1]] {
-                    let n = one[0].counts.lookup(t) ?? 0
-                    one[0].counts.insert(t, n + 1)
+                    one[0].add(t, 1)
                     one[0].total += 1
                 }
             }
@@ -112,7 +142,7 @@ pub fn journeys(s: Store, c: Cols, from: u32, to: u32, filters: [Filter], length
     }
     let parts = std.tasks.par_map_dynamic(piles, 1) { p =>
         let best: Vec<(Trail, u32)> = []
-        p.counts.for_each { t, n => best.insert_top_k((t, n), limit) { a, b => busier(a, b) } }
+        for x in p.slots { if x.1 != 0 { best.insert_top_k(x, limit) { a, b => busier(a, b) } } }
         (p.total, best)
     }
     let out = Journeys {}

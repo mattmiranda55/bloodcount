@@ -53,3 +53,17 @@ test "journeys match a slow and obvious recount" (seed: u64) {
         assert journeys(s, c, 0, 10, [], 3, 5) == Journeys {}
     }
 }
+
+test "trails that look alike are counted apart, also while their table grows" {
+    let pile = Pile.new()
+    for turn in 0..3u64 {
+        for k in 0..3000u64 { if k % 3 >= turn { pile.add(Trail { ab: k % 3, cd: k / 3 % 40, e: (k / 120).to_u32(), len: 5 }, 1) } }
+    }
+    let found: u64 = 0
+    for x in pile.slots {
+        if x.1 == 0 { continue }
+        found += 1
+        assert x.1.to_u64() == x.0.ab + 1
+    }
+    assert found == 3000 && pile.used == 3000
+}

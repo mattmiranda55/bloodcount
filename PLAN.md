@@ -49,6 +49,10 @@ of concept, and Umami (JavaScript on Postgres) is the one to beat. It replaces a
     four 90-day questions at a time about 10 million events, 237 MB once quiet became 36 MB.
 17. Deleting old events holds nobody up: done. The rest is copied from the column files, which only ever grow, while
     everything goes on. With 10 million events, the longest wait for a quick question went from 1.5 s to 0.04 s.
+18. Faster long ranges: done. Each visitor has one main visit, which is counted for its names straight away, so only visits
+    that differ from it need checking for visitors counted twice. Up to four goals share one read of the events, and
+    journeys are counted in a simpler table. With 10 million events a 90-day question went from 411 to 298 ms, and one
+    with 200 names in each panel from 542 to 352 ms. Next would be keeping the results of finished 30-day periods.
 
 ## Known gaps
 

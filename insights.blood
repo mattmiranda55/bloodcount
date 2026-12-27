@@ -66,8 +66,7 @@ priv fn ticks(clock: [Shift], from: u32, to: u32, unit: u64) -> (Vec<(u32, u64)>
 pub fn insights(s: Store, c: Cols, from: u32, to: u32, clock: [Shift], goals: [Goal], filters: [Filter], grain: Grain = GRAIN) -> Insights needs { std.tasks.Tasks } {
     let span = span_of(c, from, to, grain)
     let keep = chosen(s, c, span, filters)
-    let found: Vec<Vec<u64>> = []
-    for g in goals { found.push(reach(s, c, span, keep, g)) }
+    let found = reach(s, c, span, keep, goals)
     if span.lo == span.hi { return Insights { hours: Vec.filled(WEEK_HOURS, 0), returning: [], goals: found } }
     // Nothing happens outside the events there are, so a range of all time costs no more than it has to.
     let first = std.num.max(from, cell(c.col(C_TS), span.lo))
@@ -194,8 +193,42 @@ priv fn returning(s: Store, c: Cols, span: Span, keep: Option<Vec<u8>>, clock: [
     out
 }
 
+/// How many goals are followed in one pass over the events. Each takes a byte of a `u32`.
+const TOGETHER: u64 = 4
+
+/// How far visitors got with each goal. A visitor who comes back later goes on where they left off.
+priv fn reach(s: Store, c: Cols, whole: Span, keep: Option<Vec<u8>>, goals: [Goal]) -> Vec<Vec<u64>> needs { std.tasks.Tasks } {
+    let out: Vec<Vec<u64>> = []
+    for g in goals { out.push(Vec.filled(g.steps.len(), 0)) }
+    if goals.is_empty() { return out }
+    let spans = periods(c, whole)
+    let first: u64 = 0
+    while first < goals.len {
+        let n = std.num.min(TOGETHER, goals.len - first)
+        // Which steps of each goal a page or event matches.
+        let pages: Vec<u32> = Vec.filled(s.dicts[PAGE].len(), 0)
+        let events: Vec<u32> = Vec.filled(s.dicts[EVENT].len(), 0)
+        for g in 0..n {
+            for k in 0..goals[first + g].steps.len() {
+                let step = goals[first + g].steps[k]
+                let bit = 1u32 << (g * 8 + k).to_u32()
+                if step.by == "event" { mark_step(s.dicts[EVENT], step, bit, false, mut events) }
+                else { mark_step(s.dicts[PAGE], step, bit, true, mut pages) }
+            }
+        }
+        for span in spans {
+            let sums = reach_in(c, span, keep, pages.view_of(), events.view_of(), n)
+            for g in 0..n {
+                for k in 0..out[first + g].len() { out[first + g][k] += sums[g * MOST_STEPS + k] }
+            }
+        }
+        first += n
+    }
+    out
+}
+
 /// Which codes of a dictionary a step matches. Code 0 of `EVENT` means there was no event.
-priv fn mark_step(d: Dict, step: Step, bit: u8, blank: bool, mut masks: Vec<u8>) {
+priv fn mark_step(d: Dict, step: Step, bit: u32, blank: bool, mut masks: Vec<u32>) {
     if step.value.ends_with("*") {
         let start = std.bytes.of_str(step.value[0..step.value.len() - 1])
         for c in 0..d.len() {
@@ -207,35 +240,26 @@ priv fn mark_step(d: Dict, step: Step, bit: u8, blank: bool, mut masks: Vec<u8>)
     }
 }
 
-/// How many visitors got as far as each step, in order. Rows that match no step are dropped first. The rest are dealt
-/// out by visitor, so each core can walk its own visitors' rows in time order.
-priv fn reach(s: Store, c: Cols, whole: Span, keep: Option<Vec<u8>>, goal: Goal) -> Vec<u64> needs { std.tasks.Tasks } {
-    let counts: Vec<u64> = Vec.filled(goal.steps.len(), 0)
-    let pages: Vec<u8> = Vec.filled(s.dicts[PAGE].len(), 0)
-    let events: Vec<u8> = Vec.filled(s.dicts[EVENT].len(), 0)
-    for k in 0..goal.steps.len() {
-        let bit = 1u8 << k.to_u8()
-        if goal.steps[k].by == "event" { mark_step(s.dicts[EVENT], goal.steps[k], bit, false, mut events) }
-        else { mark_step(s.dicts[PAGE], goal.steps[k], bit, true, mut pages) }
-    }
-    for span in periods(c, whole) { reach_in(c, span, keep, pages.view_of(), events.view_of(), mut counts) }
-    counts
-}
+/// How far each visitor of one hand has got with each goal, a byte for each, and how many got as far as each step.
+struct Hand { done: Vec<u32>, sums: Vec<u64> }
 
-/// Adds the visitors of one period to `counts`.
-priv fn reach_in(c: Cols, span: Span, keep: Option<Vec<u8>>, pages: [u8], events: [u8], mut counts: Vec<u64>) needs { std.tasks.Tasks } {
-    // Each hand gets a range of visitors, small enough that a visitor's place in it fits in 24 bits.
-    let shift: u64 = 0
-    while shift < 24 && span.people >> shift >= 64 { shift += 1 }
+/// An event that matches some step: who it was by, and which steps.
+@derive(Copy)
+struct Card { who: u32, mask: u32 }
+
+/// Follows `goals` goals over a period.
+priv fn reach_in(c: Cols, span: Span, keep: Option<Vec<u8>>, pages: [u32], events: [u32], goals: u64) -> Vec<u64> needs { std.tasks.Tasks } {
+    // Each hand gets a range of visitors.
+    let shift = hand_size(span.people)
     let hands: Vec<Hand> = []
-    for _ in 0..(span.people >> shift) + 1 { hands.push(Hand { done: Vec.filled(1u64 << shift, 0), sums: Vec.filled(MOST_STEPS, 0) }) }
+    for _ in 0..(span.people >> shift) + 1 { hands.push(Hand { done: Vec.filled(1u64 << shift, 0), sums: Vec.filled(goals * MOST_STEPS, 0) }) }
     let (visit_of, page, event_of, visitor) = (c.col(C_VISIT), c.col(C_PAGE), c.col(C_EVENT), c.col(C_WHO))
     let rows = chunks(span.lo, span.hi, span.grain.rows)
     let at: u64 = 0
     while at < rows.len() {
-        let end = wave_end(at, rows.len())
+        let end = std.num.min(rows.len(), at + WAVE / 2)
         let dealt = std.tasks.par_map_dynamic(rows.view_of()[at..end], 1) { r =>
-            let cards: Vec<Vec<u32>> = []
+            let cards: Vec<Vec<Card>> = []
             for _ in 0..hands.len() { cards.push([]) }
             for i in r.0..r.1 {
                 let event = cell(event_of, i).to_u64()
@@ -244,28 +268,33 @@ priv fn reach_in(c: Cols, span: Span, keep: Option<Vec<u8>>, pages: [u8], events
                 let visit = cell(visit_of, i).to_u64()
                 if keep is .Some(k) && k[visit - span.kept_from] == 0 { continue }
                 let who = cell(visitor, visit).to_u64() - span.first_who
-                cards[who >> shift].push(((who & ((1u64 << shift) - 1)) << 8 | mask.to_u64()).to_u32())
+                cards[who >> shift].push(Card { who: (who & ((1u64 << shift) - 1)).to_u32(), mask })
             }
             cards
         }
         std.tasks.par_for_chunks_mut(mut hands, 1) { h, mut one =>
             for cards in dealt {
                 for x in cards[h] {
-                    let who = (x >> 8).to_u64()
-                    let step = one[0].done[who].to_u64()
-                    if (x & 255) >> step.to_u32() & 1 == 1 {
-                        one[0].sums[step] += 1
-                        one[0].done[who] += 1
+                    let was = one[0].done[x.who.to_u64()]
+                    let done = was
+                    for g in 0..goals {
+                        let lane = (g * 8).to_u32()
+                        let step = was >> lane & 255
+                        // After the last step nothing matches any more.
+                        if (x.mask >> lane & 255) >> step & 1 == 1 {
+                            one[0].sums[g * MOST_STEPS + step.to_u64()] += 1
+                            done += 1u32 << lane
+                        }
                     }
+                    if done != was { one[0].done[x.who.to_u64()] = done }
                 }
             }
         }
         at = end
     }
+    let sums: Vec<u64> = Vec.filled(goals * MOST_STEPS, 0)
     for h in hands {
-        for k in 0..counts.len() { counts[k] += h.sums[k] }
+        for k in 0..sums.len() { sums[k] += h.sums[k] }
     }
+    sums
 }
-
-/// How far each visitor of one hand has got, and how many got as far as each step.
-struct Hand { done: Vec<u8>, sums: Vec<u64> }

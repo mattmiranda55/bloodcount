@@ -72,7 +72,8 @@ one is used that hard, everyone looking at a shared page has to wait for their n
 ## Speed
 
 Measured on an Apple M5 with 10 cores, using made-up traffic. Times are for everything on the dashboard at once,
-including three goals, journeys and the comparison with the period before, and are the middle of several runs.
+including three goals, journeys and the comparison with the period before, and are the middle of several runs. They predate
+a change that made questions about a quarter to a third faster on the Linux computer below.
 
 | Events stored | 7 days | 30 days | 90 days | Memory at start | Right after 90-day questions | Once quiet | Start-up | Disk |
 |---|---|---|---|---|---|---|---|---|
@@ -89,7 +90,7 @@ back when other programs need it. With nothing cached, the first question about 
 0.4 s for 30 and 1.0 s for 90, and starting took 1.6 s. A site with 200 million events, 5.8 GB on disk, also worked: it
 started with 0.4 GB of memory and answered in 0.2, 0.8 and 2.3 s.
 
-Each goal has to read the whole range. With 50 million events that adds about 10 ms for a goal with a few exact pages or
+Each goal had to read the whole range when this was measured; now up to four share one read. With 50 million events that added about 10 ms for a goal with a few exact pages or
 events, and 60 ms for one whose steps match most page views.
 
 It received about 175,000 events a second from 64 connections on the same machine, with none lost; a real network will be
@@ -114,11 +115,11 @@ returning visitors where both follow the same people.
 
 | | Bloodcount | Umami | |
 |---|---|---|---|
-| 7-day dashboard, 1 million events | 14 ms | 302 ms | 22 times |
-| 30-day dashboard, 1 million events | 37 ms | 1,091 ms | 30 times |
-| 90-day dashboard, 1 million events | 58 ms | 2,489 ms | 43 times |
-| 7-day dashboard, 10 million events | 51 ms | 2,409 ms | 47 times |
-| 30-day dashboard, 10 million events | 157 ms | 10,350 ms | 66 times |
+| 7-day dashboard, 1 million events | 10 ms | 302 ms | 30 times |
+| 30-day dashboard, 1 million events | 27 ms | 1,091 ms | 40 times |
+| 90-day dashboard, 1 million events | 42 ms | 2,489 ms | 59 times |
+| 7-day dashboard, 10 million events | 39 ms | 2,409 ms | 62 times |
+| 30-day dashboard, 10 million events | 117 ms | 10,350 ms | 88 times |
 | Events received a second, 64 connections | about 96,000 | about 400 | 240 times |
 | Disk for 10 million events | 0.29 GB | 9.1 GB | 31 times |
 
@@ -138,20 +139,21 @@ is tested with, on the same computer:
 
 | | Bloodcount | Umami with ClickHouse | |
 |---|---|---|---|
-| 7-day dashboard, 1 million events | 13 ms | 127 ms | 10 times |
-| 30-day dashboard, 1 million events | 37 ms | 227 ms | 6 times |
-| 90-day dashboard, 1 million events | 58 ms | 301 ms | 5 times |
-| 7-day dashboard, 10 million events | 54 ms | 256 ms | 5 times |
-| 30-day dashboard, 10 million events | 148 ms | 659 ms | 4 times |
-| 90-day dashboard, 10 million events | 411 ms | 1,350 ms | 3 times |
+| 7-day dashboard, 1 million events | 10 ms | 143 ms | 14 times |
+| 30-day dashboard, 1 million events | 27 ms | 231 ms | 9 times |
+| 90-day dashboard, 1 million events | 42 ms | 319 ms | 8 times |
+| 7-day dashboard, 10 million events | 39 ms | 260 ms | 7 times |
+| 30-day dashboard, 10 million events | 117 ms | 671 ms | 6 times |
+| 90-day dashboard, 10 million events | 298 ms | 1,350 ms | 5 times |
 | Disk for 10 million events | 0.29 GB | 1.6 GB | 5 times |
 
-Its separate reports took 0.1 to 2.5 s for 30 days of 10 million events. Umami estimates most visitor counts there, so
+Its separate reports took 0.1 to 2.6 s for 30 days of 10 million events. Umami estimates most visitor counts there, so
 they are up to about 1% off. Counted exactly, ClickHouse gives the same numbers as Bloodcount. It received about 110 events a
 second, because Umami then writes each on its own. For busy sites Umami can put Kafka in between, which wasn't tested.
 
 What to keep in mind:
 
+- Bloodcount's times against PostgreSQL were measured again after it got faster; Umami's there are from the first run.
 - Bloodcount works out each of these answers afresh here. Asked the same again within a few seconds, it takes about 1 ms.
 - Umami does more: revenue, session replay, heatmaps, teams and so on. It also stores more about each event, and its
   indexes, most of its disk use, serve those features too.

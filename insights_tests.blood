@@ -94,11 +94,12 @@ test "goals, returning visitors and busy hours match a slow and obvious recount"
             [Shift { at: 0, offset: 34_200 }, Shift { at: mid, offset: 37_800 }],
         ]
         let goals: Vec<Goal> = [
+            // As long as can be and finished by some, right before another goal that is followed in the same pass.
+            Goal { name: "long", steps: [step("page", "*"), step("page", "*"), step("page", "*"), step("page", "*"), step("page", "*"), step("page", "*"), step("page", "*"), step("event", "*")] },
             Goal { name: "one", steps: [step("page", "/p3")] },
             Goal { name: "all", steps: [step("page", "/p*"), step("event", "e*"), step("page", "/p1")] },
             Goal { name: "same page twice", steps: [step("page", "/p2"), step("page", "/p2"), step("event", "e1")] },
             Goal { name: "never", steps: [step("page", "/p1"), step("event", "nothing"), step("page", "/p*")] },
-            Goal { name: "long", steps: [step("page", "*"), step("page", "*"), step("page", "*"), step("page", "*"), step("page", "*"), step("page", "*"), step("page", "*"), step("event", "*")] },
         ]
         let sets: Vec<Vec<Filter>> = [
             [], [Filter { dim: SOURCE, value: "s2" }],
