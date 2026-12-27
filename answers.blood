@@ -51,8 +51,9 @@ pub enum Claim {
 /// Whether the answer to `a` also answers `b`, asked at `now`.
 pub fn same_question(a: Question, b: Question, now: u32) -> bool {
     if a.points != b.points || a.limit != b.limit || a.journey != b.journey || a.filters != b.filters || a.clock != b.clock { return false }
-    if a.to == b.to && a.before == b.before { return true }
+    if a.to == b.to && a.before == b.before && a.before_to == b.before_to { return true }
     apart(a.to, now) <= NOW_NEAR && apart(b.to, now) <= NOW_NEAR && apart(a.to, b.to) <= NOW_SLACK && apart(a.before, b.before) <= NOW_SLACK
+        && apart(a.before_to, b.before_to) <= NOW_SLACK
 }
 
 priv fn apart(a: u32, b: u32) -> u32 { if a > b { a - b } else { b - a } }

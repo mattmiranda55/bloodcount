@@ -48,6 +48,8 @@ button:disabled { opacity: .5; cursor: default; }
 .ranges button:focus-visible { outline-offset: -4px; }
 .dates { display: flex; align-items: center; gap: 8px; }
 .dates input { width: auto; }
+.versus { display: flex; align-items: center; gap: 8px; color: var(--soft); }
+.versus select { color: var(--ink); }
 .chips { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
 .chips button { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: var(--bar); border-color: transparent; }
 .chips button:hover { background: var(--bar-on); }

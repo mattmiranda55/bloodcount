@@ -32,7 +32,8 @@ struct NewSite { name: str, domain: str = "" }
 struct Choice { by: str, value: str }
 
 @derive(std.Json, Eq)
-struct Question { points: Vec<u32>, to: u32, before: u32, limit: u64 = 10, filters: Vec<Choice> = [], clock: Vec<Shift> = [], journey: u64 = 0 }
+/// `before` is where the period to compare with starts. It ends where the range starts, unless `before_to` says otherwise.
+struct Question { points: Vec<u32>, to: u32, before: u32, before_to: u32 = 0, limit: u64 = 10, filters: Vec<Choice> = [], clock: Vec<Shift> = [], journey: u64 = 0 }
 
 @derive(std.Json)
 struct Reply { now: Answer, before: Totals, insights: Insights, journeys: Journeys, goals: Vec<Goal>, live: u64, events: u64, micros: u64 }
@@ -126,6 +127,8 @@ priv fn read_question(body: [u8]) -> Wants fails { Unclear } {
         if q.points[i] <= q.points[i - 1] { fail Unclear { why: "points must be in time order" } }
     }
     if q.to < q.points[q.points.len() - 1] || q.before > q.points[0] { fail Unclear { why: "the range is back to front" } }
+    if q.before_to == 0 { q.before_to = q.points[0] }
+    if q.before_to < q.before || q.before_to > q.points[0] { fail Unclear { why: "the period to compare with is back to front or too late" } }
     let filters: Vec<Filter> = []
     for c in q.filters {
         let .Some(dim) = dim_named(c.by) else { fail Unclear { why: "unknown filter" } }
@@ -144,7 +147,7 @@ priv fn read_question(body: [u8]) -> Wants fails { Unclear } {
 
 priv fn stats(store: Store, cols: Cols, goals: Vec<Goal>, q: Question, filters: [Filter], now: u32, memo: Memo) -> http.Response needs { std.sys.Clock, std.tasks.Tasks } {
     let began = std.sys.Clock.now()
-    let before = headline(store, cols, q.before, q.points[0], filters, memo)
+    let before = headline(store, cols, q.before, q.before_to, filters, memo)
     let more = insights(store, cols, q.points[0], q.to, q.clock.view_of(), goals.view_of(), filters, memo)
     let paths = if q.journey == 0 { Journeys {} } else { journeys(store, cols, q.points[0], q.to, filters, q.journey, q.limit, memo) }
     let kept: Vec<Filter> = []

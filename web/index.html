@@ -29,6 +29,10 @@
       <span aria-hidden="true">to</span>
       <label class="hide" for="date-to">To</label><input type="date" id="date-to" required>
     </form>
+    <label class="versus">Compare with
+      <select id="versus"><option value="">the period before</option><option value="year">a year earlier</option></select>
+    </label>
+    <button type="button" id="save-csv">Download CSV</button>
     <div class="chips" id="chips"></div>
   </div>
   <div id="results">
@@ -73,7 +77,7 @@
   <p>Paste this into the <code>&lt;head&gt;</code> of every page. Single-page apps only need it once.</p>
   <pre id="snippet" tabindex="0"></pre>
   <div class="row"><button type="button" class="main" id="copy">Copy</button><button type="button" id="close-setup">Close</button></div>
-  <p class="note">To record a custom event, add <code>data-track="signup"</code> to a button, or call <code>bloodcount.track("signup")</code>.</p>
+  <p class="note">To record a custom event, add <code>data-track="signup"</code> to a button, or call <code>bloodcount.track("signup")</code>. To record links to other sites and file downloads as well, add <code>data-links</code> to the script tag.</p>
   <div class="share">
     <h3>Share link</h3>
     <p class="note">Anyone with the link can see this site’s numbers without a password. They can’t change anything or see your other sites.</p>

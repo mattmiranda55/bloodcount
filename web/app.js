@@ -121,7 +121,7 @@ function clock(from, to) {
 }
 
 // ---- state, kept in the address so a view can be bookmarked ----
-const state = { sites: [], site: "", range: "30d", from: "", until: "", filters: [], metric: "visitors", tabs: {}, open: {}, table: false, journey: 3, data: null, span: null };
+const state = { sites: [], site: "", range: "30d", from: "", until: "", filters: [], metric: "visitors", versus: "", tabs: {}, open: {}, table: false, journey: 3, data: null, span: null };
 
 function readAddress() {
   const p = new URLSearchParams(location.hash.slice(1));
@@ -129,11 +129,13 @@ function readAddress() {
   state.range = RANGES.some(([k]) => k === p.get("range")) ? p.get("range") : "30d";
   [state.from, state.until] = [p.get("from"), p.get("until")];
   if (state.range === "custom" && !(isDay(state.from) && isDay(state.until) && state.from <= state.until && state.from <= dayText(new Date()))) state.range = "30d";
+  state.versus = p.get("versus") === "year" ? "year" : "";
   state.filters = [...p].filter(([k]) => Object.hasOwn(DIMS, k)).map(([by, value]) => ({ by, value }));
 }
 function writeAddress() {
   const p = new URLSearchParams(shareKey ? { range: state.range } : { site: state.site, range: state.range });
   if (state.range === "custom") { p.set("from", state.from); p.set("until", state.until); }
+  if (state.versus) p.set("versus", state.versus);
   for (const f of state.filters) p.append(f.by, f.value);
   history.replaceState(null, "", `#${p}`);
 }
@@ -150,6 +152,13 @@ function complain(e) {
 }
 
 // ---- loading ----
+/** The period to compare with: the one just before, or the same dates a year earlier. */
+function compared(from, to) {
+  if (state.versus !== "year") return { before: Math.max(0, from - (to - from)) };
+  const back = (at) => { const d = new Date(at * 1000); d.setFullYear(d.getFullYear() - 1); return Math.max(1, Math.floor(d / 1000)); };
+  // A range of more than a year would overlap itself, so the comparison stops where the range starts.
+  return { before: back(from), before_to: Math.min(from, back(to)) };
+}
 let asked = 0;
 async function load(quiet) {
   if (!state.site) return;
@@ -158,7 +167,7 @@ async function load(quiet) {
   const range = span(), { points, to } = range;
   try {
     const data = await call(statsPath(), sendJson("POST", {
-      points, to, before: Math.max(0, points[0] - (to - points[0])), limit: 50, filters: state.filters, clock: clock(points[0], to), journey: state.journey,
+      points, to, ...compared(points[0], to), limit: 50, filters: state.filters, clock: clock(points[0], to), journey: state.journey,
     }));
     if (mine !== asked) return;
     state.data = data;
@@ -187,6 +196,7 @@ function toggleFilter(by, value) {
 function drawControls() {
   $("ranges").replaceChildren(...RANGES.map(([key, label]) =>
     el("button", { type: "button", ariaPressed: String(key === state.range), onclick: () => (key === "custom" ? pickDates() : change({ range: key })) }, label)));
+  $("versus").value = state.versus;
   $("dates").hidden = state.range !== "custom";
   $("date-from").value = state.from || ""; $("date-to").value = state.until || "";
   $("date-from").max = $("date-to").max = dayText(new Date());
@@ -666,6 +676,32 @@ $("delete-form").onsubmit = async (e) => {
     state.filters = [];
     await start();
   } catch (err) { complain(err); }
+};
+$("versus").onchange = () => change({ versus: $("versus").value });
+
+/** Everything on the page as one spreadsheet, with a column that says which part each row belongs to. */
+function csv() {
+  const { now, before, insights, goals, journeys } = state.data, { points, unit } = state.span;
+  const rows = [["part", "name", "count", "visitors"]];
+  // Names come from strangers, and a spreadsheet would run one that starts like a formula.
+  const safe = (v) => { const t = String(v); return typeof v === "string" && /^[=+\-@\t\r]/.test(t) ? `'${t}` : t; };
+  const when = (at) => { const d = new Date(at * 1000); return dayText(d) + (unit === "hour" ? ` ${String(d.getHours()).padStart(2, "0")}:00` : ""); };
+  for (const [part, t] of [["Total", now.totals], ["Compared with", before]]) {
+    rows.push([part, "Visits", t.visits, t.visitors], [part, "Page views", t.views, ""], [part, "Visits with one page or event", t.bounces, ""], [part, "Seconds on site", t.seconds, ""]);
+  }
+  for (const p of now.points) rows.push([`Page views per ${unit}`, when(p.at), p.views, p.visitors]);
+  for (const [dim, d] of Object.entries(DIMS)) for (const r of now.panels[d.index]) rows.push([d.title, nameOf(dim, r.name), r.count, r.visitors]);
+  goals.forEach((g, i) => g.steps.forEach((s, k) => rows.push([`Goal: ${g.name}`, `${k + 1}. ${stepText(s)}`, "", insights.goals[i][k]])));
+  for (const p of journeys.paths) rows.push(["Journeys", p.steps.map((s) => (s.by === "event" ? `Event: ${s.value}` : s.value)).join(" → "), p.visits, ""]);
+  return rows.map((r) => r.map((v) => `"${safe(v).replaceAll('"', '""')}"`).join(",")).join("\r\n");
+}
+$("save-csv").onclick = () => {
+  if (!state.data) return;
+  const { points, to } = state.span;
+  // The mark at the start tells Excel that this is UTF-8.
+  const url = URL.createObjectURL(new Blob(["\ufeff", csv()], { type: "text/csv" }));
+  el("a", { href: url, download: `bloodcount ${dayText(new Date(points[0] * 1000))} to ${dayText(new Date((to - 1) * 1000))}.csv` }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
 };
 $("site").onchange = () => change({ site: $("site").value, filters: [] });
 $("as-table").onclick = () => { state.table = !state.table; draw(); };

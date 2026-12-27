@@ -22,11 +22,13 @@ Add a site in the dashboard, then put its script on your pages:
 ```
 
 Page changes in single-page apps are picked up automatically. To record a custom event, add `data-track="signup"` to
-anything clickable, or call `bloodcount.track("signup")`.
+anything clickable, or call `bloodcount.track("signup")`. Add `data-links` to the script tag to also record links to other
+sites and file downloads, as events like `Link: github.com` and `File: report.pdf`.
 
 ## What it shows
 
-- Visitors, visits, page views, bounce rate and visit length, over any dates and next to the period before.
+- Visitors, visits, page views, bounce rate and visit length, over any dates, next to the period before or a year earlier.
+- Everything on the page as a **CSV file**, with one click.
 - Pages, entry and exit pages, sources, campaigns, countries, browsers, systems, devices and custom events. Click any of
   them to see only the visits that match.
 - **Goals:** pick a page or event and see how many visitors get there. Add up to 8 steps to see where they drop off. End

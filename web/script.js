@@ -43,6 +43,21 @@
     if (el) send(el.getAttribute("data-track"));
   }, true);
 
+  // With data-links on the script tag, following a link to another site or to a file is recorded as well.
+  if (me.hasAttribute("data-links")) {
+    var follow = function (e) {
+      var a = e.target.closest && e.target.closest("a[href]");
+      if (!a || e.button > 1 || a.hasAttribute("data-track") || !/^https?:$/.test(a.protocol)) return;
+      var file = /\/([^/]+\.(?:pdf|zip|gz|7z|rar|dmg|pkg|exe|msi|apk|csv|xlsx?|docx?|pptx?|mp3|mp4|mov|epub))$/i.exec(a.pathname);
+      var name = file && file[1];
+      try { name = decodeURIComponent(name); } catch (e) {}
+      if (file) send("File: " + name);
+      else if (a.host !== location.host) send("Link: " + a.host.replace(/^www\./, ""));
+    };
+    addEventListener("click", follow, true);
+    addEventListener("auxclick", follow, true);
+  }
+
   window.bloodcount = { track: function (name) { if (name) send(String(name)); } };
   if (document.visibilityState === "prerender") {
     document.addEventListener("visibilitychange", view, { once: true });

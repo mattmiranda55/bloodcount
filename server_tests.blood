@@ -20,6 +20,7 @@ bundle Fake = { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.
 
 test "a page view travels from the script to the dashboard" {
     provide { Fake } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 5_000_000_000_000 })
         let front = open_front("/data", .None)?
         let state = open_state("/data")?
         let inbox = std.sync.Shared.new_mutex(state.inbox())
@@ -67,6 +68,11 @@ test "a page view travels from the script to the dashboard" {
             let walked = http.call(.Post, "/api/stats/${info.id}", LOCAL, r#"{"points":[0],"to":4000000000,"before":0,"journey":1}"#)
             assert body_text(walked).contains(r#""paths":[{"steps":[{"by":"page","value":"/pricing"}],"visits":1}]"#)
             assert body_text(asked).contains("\"views\":1")
+            // The period to compare with can end before the range starts.
+            let earlier = http.call(.Post, "/api/stats/${info.id}", LOCAL, r#"{"points":[4000000000],"to":4000000001,"before":0}"#)
+            assert body_text(earlier).contains(r#""before":{"views":1,"visitors":1,"visits":1"#)
+            let ended = http.call(.Post, "/api/stats/${info.id}", LOCAL, r#"{"points":[4000000000],"to":4000000001,"before":0,"before_to":1000}"#)
+            assert body_text(ended).contains(r#""before":{"views":0,"visitors":0,"visits":0"#)
             assert std.sync.Shared.with_mutex(shared, { mut st =>
                 st.come_home(desk, readings)
                 st.save_all()
@@ -150,6 +156,7 @@ test "bad questions are refused, never a crash" {
                 r#"{"points":[1],"to":9,"before":0,"limit":201}"#, r#"{"points":[1],"to":99999999999,"before":0}"#,
                 r#"{"points":[1],"to":9,"before":0,"clock":[{"at":0,"offset":90000}]}"#, r#"{"points":[1],"to":9,"before":0,"clock":[{"at":5,"offset":0},{"at":5,"offset":0}]}"#,
                 r#"{"points":[1],"to":9,"before":0,"journey":6}"#,
+                r#"{"points":[5],"to":9,"before":3,"before_to":2}"#, r#"{"points":[5],"to":9,"before":3,"before_to":6}"#,
                 r#"{"points":[1],"to":9,"before":0,"filters":[{"by":"nothing","value":""}]}"#,
             ] { assert http.call(.Post, "/api/stats/$id", LOCAL, q).status == 400 }
             assert http.call(.Post, "/api/stats/none", LOCAL, r#"{"points":[1],"to":9,"before":0}"#).status == 404
@@ -573,6 +580,8 @@ test "questions are the same only if their answers are" {
     assert !same_question(q, Question { points: [1000, 2001], to: now, before: 500 }, now)
     assert !same_question(q, Question { points: [1000, 2000], to: now, before: 500, limit: 11 }, now)
     assert !same_question(q, Question { points: [1000, 2000], to: now, before: 500, journey: 2 }, now)
+    assert !same_question(q, Question { points: [1000, 2000], to: now, before: 500, before_to: 900 }, now)
+    assert !same_question(Question { points: [1000, 2000], to: 5000, before: 500, before_to: 900 }, Question { points: [1000, 2000], to: 5000, before: 500, before_to: 901 }, now)
     assert !same_question(q, Question { points: [1000, 2000], to: now, before: 500, filters: [Choice { by: "page", value: "/" }] }, now)
     assert !same_question(q, Question { points: [1000, 2000], to: now, before: 500, clock: [Shift { at: 0, offset: 3600 }] }, now)
 }
