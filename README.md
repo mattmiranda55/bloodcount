@@ -81,6 +81,20 @@ a change that made questions about a quarter to a third faster on the Linux comp
 | 10 million | 16 ms | 36 ms | 98 ms | 23 MB | 151 MB | 94 MB | 0.1 s | 294 MB |
 | 50 million | 46 ms | 170 ms | 478 ms | 98 MB | 474 MB | 231 MB | 0.4 s | 1.4 GB |
 
+Those are the times for a range nobody has asked about yet. What is found out about months that have ended is kept, so
+asking again, also hours later with new events, only reads the newest part. On a Linux computer with 4 cores at 2.1 GHz:
+
+| Range | First time | After that |
+|---|---|---|
+| 90 days, 1 million events | 59 ms | 8 ms |
+| 30 days, 10 million events in 90 days | 168 ms | 85 ms |
+| 90 days, 10 million events in 90 days | 341 ms | 93 ms |
+| A year, 10 million events in a year | 417 ms | 49 ms |
+
+This takes at most 64 MB, for all sites together, and is dropped after ten minutes without use or when the program stops.
+Other filters, goals or time zones count as a new question. Up to 30 days are read again, because months end when visitors
+get new numbers.
+
 Most of the memory right after a question is already free, but macOS keeps it with the program for a while. With that
 switched off (`MallocLargeCache=0`), 90-day questions about 50 million events peaked at 189 MB, and 101 MB was left
 afterwards. That setting made them a little slower.
@@ -154,7 +168,8 @@ second, because Umami then writes each on its own. For busy sites Umami can put 
 What to keep in mind:
 
 - Bloodcount's times against PostgreSQL were measured again after it got faster; Umami's there are from the first run.
-- Bloodcount works out each of these answers afresh here. Asked the same again within a few seconds, it takes about 1 ms.
+- Bloodcount's times are for a range nobody has asked about yet, before it kept what it finds; see Speed for how much
+  faster it is after that. Asked the same again within a few seconds, it takes about 1 ms.
 - Umami does more: revenue, session replay, heatmaps, teams and so on. It also stores more about each event, and its
   indexes, most of its disk use, serve those features too.
 - Memory isn't in the table because PostgreSQL uses what it is given, here 4 GB of cache, and Umami itself took about

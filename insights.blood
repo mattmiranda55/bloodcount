@@ -63,19 +63,71 @@ priv fn ticks(clock: [Shift], from: u32, to: u32, unit: u64) -> (Vec<(u32, u64)>
     (out, local(to, clock[k].offset) % unit == 0)
 }
 
-pub fn insights(s: Store, c: Cols, from: u32, to: u32, clock: [Shift], goals: [Goal], filters: [Filter], grain: Grain = GRAIN) -> Insights needs { std.tasks.Tasks } {
-    let span = span_of(c, from, to, grain)
-    let keep = chosen(s, c, span, filters)
-    let found = reach(s, c, span, keep, goals)
-    if span.lo == span.hi { return Insights { hours: Vec.filled(WEEK_HOURS, 0), returning: [], goals: found } }
+/// What `insights` found in one piece. Days have their number on the reader's clock.
+pub struct Habits { hours: Vec<u64>, days: Vec<(u64, Cohort)>, goals: Vec<Vec<u64>> }
+
+/// The part of a clock that matters between two moments.
+priv fn clock_for(clock: [Shift], from: u32, to: u32) -> Vec<Shift> {
+    let out: Vec<Shift> = []
+    for k in 0..clock.len {
+        if (k + 1 < clock.len && clock[k + 1].at <= from) || (k > 0 && clock[k].at > to) { continue }
+        out.push(Shift { at: if out.is_empty() { 0 } else { clock[k].at }, offset: clock[k].offset })
+    }
+    out
+}
+
+pub fn insights(s: Store, c: Cols, from: u32, to: u32, clock: [Shift], goals: [Goal], filters: [Filter], memo: Memo, grain: Grain = GRAIN) -> Insights needs { std.tasks.Tasks } {
+    let out = Insights { hours: Vec.filled(WEEK_HOURS, 0), returning: [], goals: [] }
+    for g in goals { out.goals.push(Vec.filled(g.steps.len(), 0)) }
+    let (lo, hi) = rows_of(c, from, to)
+    if lo == hi { return out }
     // Nothing happens outside the events there are, so a range of all time costs no more than it has to.
-    let first = std.num.max(from, cell(c.col(C_TS), span.lo))
-    let last = cell(c.col(C_TS), span.hi - 1)
+    let first = std.num.max(from, cell(c.col(C_TS), lo))
+    let last = cell(c.col(C_TS), hi - 1)
     let end = std.num.min(to.to_u64(), last.to_u64() + (FOLLOW_DAYS + 2) * DAY).to_u32()
-    Insights {
-        hours: busy_hours(c, span, keep, clock, first, std.num.min(to, last + 1)),
-        returning: returning(s, c, span, keep, clock, first, end),
-        goals: found,
+    let aims = ""
+    for g in goals { aims.push(std.json.encode(g.steps)) }
+    // The number of the last day in `out.returning`.
+    let day: u64 = 0
+    for piece in periods(c, lo, hi, grain) {
+        let begins = if piece.0 == lo { first } else { turn_before(c, piece.0) }
+        let ends = if piece.1 == hi { end } else { turn_before(c, piece.1) }
+        let hands = clock_for(clock, begins, ends)
+        let keeps = settled(c, piece.1, by_exit(filters))
+        let key = memo.key(piece.0, piece.1, "habits $begins $ends ${filter_text(filters)}${std.json.encode(hands)}$aims")
+        if keeps && memo.find(key) is .Some(f) {
+            std.sync.Shared.with(f, { f => if f is .Habits(h) { out.add(h, mut day) } })
+            std.sync.Shared.release(move f)
+            continue
+        }
+        let span = span_rows(c, piece.0, piece.1, grain)
+        let keep = chosen(s, c, span, filters)
+        let h = Habits {
+            hours: busy_hours(c, span, keep, hands.view_of(), begins, std.num.min(ends, cell(c.col(C_TS), piece.1 - 1) + 1)),
+            days: returning(s, c, span, keep, hands.view_of(), begins, ends),
+            goals: reach(s, c, span, keep, goals),
+        }
+        out.add(h, mut day)
+        if keeps { memo.keep(key, .Habits(h)) }
+    }
+    out
+}
+
+/// Adds what was found in the next piece. `day` is the number of the last day so far.
+priv fn Insights.add(mut out: Insights, h: Habits, mut day: u64) {
+    for k in 0..WEEK_HOURS { out.hours[k] += h.hours[k] }
+    for g in 0..h.goals.len() {
+        for k in 0..h.goals[g].len() { out.goals[g][k] += h.goals[g][k] }
+    }
+    for x in h.days {
+        // Visitors can get new numbers in the middle of a day. Nobody from before can be followed past that, and nobody
+        // from after was there all day, so that day only gets a size.
+        if !out.returning.is_empty() && x.0 <= day {
+            out.returning[out.returning.len() - 1].visitors += x.1.visitors
+            continue
+        }
+        day = x.0
+        out.returning.push(x.1.clone())
     }
 }
 
@@ -124,7 +176,7 @@ priv fn known_at(s: Store, c: Cols, row: u64, grain: Grain) -> Mark needs { std.
 /// the new ones of a day are a range of numbers.
 ///
 /// With filters, a visitor is followed if a visit on their first day passes, and coming back in any visit counts.
-priv fn returning(s: Store, c: Cols, span: Span, keep: Option<Vec<u8>>, clock: [Shift], from: u32, to: u32) -> Vec<Cohort> needs { std.tasks.Tasks } {
+priv fn returning(s: Store, c: Cols, span: Span, keep: Option<Vec<u8>>, clock: [Shift], from: u32, to: u32) -> Vec<(u64, Cohort)> needs { std.tasks.Tasks } {
     let (days, whole) = ticks(clock, from, to, DAY)
     let count = days.len()
     let cuts: Vec<u64> = []
@@ -158,12 +210,12 @@ priv fn returning(s: Store, c: Cols, span: Span, keep: Option<Vec<u8>>, clock: [
         out
     }
     let day_of: Vec<u16> = Vec.with_capacity(known[count] - known[0])
-    let out: Vec<Cohort> = []
+    let out: Vec<(u64, Cohort)> = []
     for d in 0..count {
         let size: u64 = 0
         for x in starts[d] { size += if x == 0 { 0 } else { 1 } }
         day_of.append_copy(starts[d])
-        out.push(Cohort { at: days[d].0, visitors: size, back: [] })
+        out.push((days[d].1, Cohort { at: days[d].0, visitors: size, back: [] }))
     }
 
     // `seen[d][n]`: who was active on day `d`, `n` days after their first.
@@ -187,7 +239,7 @@ priv fn returning(s: Store, c: Cols, span: Span, keep: Option<Vec<u8>>, clock: [
             if d + n >= complete { break }
             let ends = if d + n + 1 < count { days[d + n + 1].0 } else { to }
             if ends.to_u64() > until { break }
-            out[d].back.push(seen[d + n][n])
+            out[d].1.back.push(seen[d + n][n])
         }
     }
     out
@@ -196,12 +248,10 @@ priv fn returning(s: Store, c: Cols, span: Span, keep: Option<Vec<u8>>, clock: [
 /// How many goals are followed in one pass over the events. Each takes a byte of a `u32`.
 const TOGETHER: u64 = 4
 
-/// How far visitors got with each goal. A visitor who comes back later goes on where they left off.
-priv fn reach(s: Store, c: Cols, whole: Span, keep: Option<Vec<u8>>, goals: [Goal]) -> Vec<Vec<u64>> needs { std.tasks.Tasks } {
+/// How far the visitors of a piece got with each goal. A visitor who comes back later goes on where they left off.
+priv fn reach(s: Store, c: Cols, span: Span, keep: Option<Vec<u8>>, goals: [Goal]) -> Vec<Vec<u64>> needs { std.tasks.Tasks } {
     let out: Vec<Vec<u64>> = []
     for g in goals { out.push(Vec.filled(g.steps.len(), 0)) }
-    if goals.is_empty() { return out }
-    let spans = periods(c, whole)
     let first: u64 = 0
     while first < goals.len {
         let n = std.num.min(TOGETHER, goals.len - first)
@@ -216,11 +266,9 @@ priv fn reach(s: Store, c: Cols, whole: Span, keep: Option<Vec<u8>>, goals: [Goa
                 else { mark_step(s.dicts[PAGE], step, bit, true, mut pages) }
             }
         }
-        for span in spans {
-            let sums = reach_in(c, span, keep, pages.view_of(), events.view_of(), n)
-            for g in 0..n {
-                for k in 0..out[first + g].len() { out[first + g][k] += sums[g * MOST_STEPS + k] }
-            }
+        let sums = reach_in(c, span, keep, pages.view_of(), events.view_of(), n)
+        for g in 0..n {
+            for k in 0..out[first + g].len() { out[first + g][k] = sums[g * MOST_STEPS + k] }
         }
         first += n
     }
@@ -247,7 +295,7 @@ struct Hand { done: Vec<u32>, sums: Vec<u64> }
 @derive(Copy)
 struct Card { who: u32, mask: u32 }
 
-/// Follows `goals` goals over a period.
+/// Follows `goals` goals at once.
 priv fn reach_in(c: Cols, span: Span, keep: Option<Vec<u8>>, pages: [u32], events: [u32], goals: u64) -> Vec<u64> needs { std.tasks.Tasks } {
     // Each hand gets a range of visitors.
     let shift = hand_size(span.people)
@@ -266,7 +314,7 @@ priv fn reach_in(c: Cols, span: Span, keep: Option<Vec<u8>>, pages: [u32], event
                 let mask = if event == 0 { pages[cell(page, i).to_u64()] } else { events[event] }
                 if mask == 0 { continue }
                 let visit = cell(visit_of, i).to_u64()
-                if keep is .Some(k) && k[visit - span.kept_from] == 0 { continue }
+                if keep is .Some(k) && k[visit - span.base] == 0 { continue }
                 let who = cell(visitor, visit).to_u64() - span.first_who
                 cards[who >> shift].push(Card { who: (who & ((1u64 << shift) - 1)).to_u32(), mask })
             }

@@ -52,7 +52,11 @@ of concept, and Umami (JavaScript on Postgres) is the one to beat. It replaces a
 18. Faster long ranges: done. Each visitor has one main visit, which is counted for its names straight away, so only visits
     that differ from it need checking for visitors counted twice. Up to four goals share one read of the events, and
     journeys are counted in a simpler table. With 10 million events a 90-day question went from 411 to 298 ms, and one
-    with 200 names in each panel from 542 to 352 ms. Next would be keeping the results of finished 30-day periods.
+    with 200 names in each panel from 542 to 352 ms.
+19. Keeping what was found about finished periods: done, in `shelf.blood`. A question is answered in pieces that end when
+    visitors get new numbers, and what is found in a finished piece is kept in memory. With 10 million events, asking
+    again takes 93 instead of 317 ms for 90 days, and 49 instead of 328 ms for a year. The newest piece is always read again,
+    and so is the last page of visits that could still go on.
 
 ## Known gaps
 

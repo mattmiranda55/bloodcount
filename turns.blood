@@ -4,7 +4,7 @@
 /// stores being read are here and can't change. Anything that changes a site first waits until it is alone, brings
 /// everything home and adds what arrived in the meantime.
 ///
-/// Lock order: permission to work, a turn, the state, the desk or the list of stores here, the inbox.
+/// Lock order: permission to work, a turn, the state, the desk or the list of stores here, the shelf or the inbox.
 namespace bloodcount
 
 pub struct Turns {
@@ -29,7 +29,11 @@ pub const STALE_NS: u64 = 2_000_000_000
 /// A store that questions are reading.
 linear struct Reading { site: str, store: std.sync.Shared<Store> }
 
-pub linear struct Readings { list: Vec<Reading> }
+pub linear struct Readings {
+    list: Vec<Reading>,
+    /// What earlier questions found.
+    pub shelf: std.sync.Shared<std.sync.Mutex<Shelf>>,
+}
 
 pub fn Turns.new() -> Turns {
     let busy: Vec<std.sync.Semaphore> = []
@@ -37,10 +41,11 @@ pub fn Turns.new() -> Turns {
     Turns { door: std.sync.Semaphore.new(1), seats: std.sync.Semaphore.new(SEATS), work: std.sync.Semaphore.new(AT_ONCE), busy }
 }
 
-pub fn Readings.new() -> Readings { Readings { list: Vec.new_linear<Reading>() } }
+pub fn Readings.new() -> Readings { Readings { list: Vec.new_linear<Reading>(), shelf: std.sync.Shared.new_mutex(Shelf.new(SHELF_BYTES)) } }
 
 pub fn Readings.close(move r: Readings) {
-    let Readings { list } = move r
+    let Readings { list, shelf } = move r
+    std.sync.Shared.release_mutex_with(move shelf) { move s => s.close() }
     list.drain_with { move x =>
         let Reading { store, .. } = move x
         std.sync.Shared.release(move store)
@@ -82,11 +87,12 @@ pub fn Turns.start_work(t: Turns) { t.work.acquire(1) }
 pub fn Turns.end_work(t: Turns) { t.work.release(1) }
 
 /// What one question reads. It stays the same whatever happens to the site.
-pub linear struct Look { pub store: std.sync.Shared<Store>, pub cols: Cols, pub goals: Vec<Goal> }
+pub linear struct Look { pub store: std.sync.Shared<Store>, pub cols: Cols, pub goals: Vec<Goal>, pub memo: Memo }
 
 pub fn Look.close(move l: Look) {
-    let Look { store, cols, .. } = move l
+    let Look { store, cols, memo, .. } = move l
     cols.close()
+    memo.close()
     std.sync.Shared.release(move store)
 }
 
@@ -99,6 +105,8 @@ pub fn State.look(mut st: State, id: str, desk: std.sync.Shared<std.sync.Mutex<D
     let at = st.find(id) ?? fail NoSite {}
     let goals = st.sites[at].info.goals.clone()
     let dir = st.sites[at].log.dir.clone()
+    // Deleting old events gives rows other numbers, and the site another version.
+    let name = "$id.${st.sites[at].info.version}"
     if st.sites[at].read_as is .Some(_) {
         let store = std.sync.Shared.with_mutex(readings, { mut r =>
             let k: u64 = 0
@@ -111,14 +119,17 @@ pub fn State.look(mut st: State, id: str, desk: std.sync.Shared<std.sync.Mutex<D
                 fail std.sys.IoError { path, kind }
             }
         }
-        return Look { store, cols, goals }
+        return Look { store, cols, goals, memo: std.sync.Shared.with_mutex(readings, { mut r => Memo.new(r.shelf, name) }) }
     }
     let cols = st.sites[at].read()?
     st.sites[at].read_as = .Some((st.sites[at].store.len(), st.sites[at].store.first_ts))
     let store = std.sync.Shared.new(std.mem.replace(mut st.sites[at].store, Store.new(0)))
     let mine = store.share()
-    std.sync.Shared.with_mutex(readings, { mut r => r.list.push_linear(Reading { site: id.clone(), store }) })
-    Look { store: mine, cols, goals }
+    let memo = std.sync.Shared.with_mutex(readings, { mut r =>
+        r.list.push_linear(Reading { site: id.clone(), store })
+        Memo.new(r.shelf, name)
+    })
+    Look { store: mine, cols, goals, memo }
 }
 
 /// Adds what has arrived, then lends the sites out.

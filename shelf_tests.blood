@@ -1,0 +1,222 @@
+namespace bloodcount
+
+/// Runs `f` with an empty shelf.
+fn with_shelf<R>(room: u64, f: |Memo| -> R from { f }) -> R {
+    let shelf = std.sync.Shared.new_mutex(Shelf.new(room))
+    let memo = Memo.new(shelf, "test")
+    std.sync.Shared.release_mutex_with(move shelf) { move s => s.close() }
+    let out = f(memo)
+    memo.close()
+    out
+}
+
+// Each asks twice, so that every test of these also checks what comes off the shelf.
+fn twice_answer(s: Store, c: Cols, ask: Ask, grain: Grain = GRAIN) -> Answer needs { std.tasks.Tasks } {
+    with_shelf(SHELF_BYTES) { m =>
+        let first = answer(s, c, ask, m, grain)
+        assert answer(s, c, ask, m, grain) == first
+        first
+    }
+}
+
+fn twice_headline(s: Store, c: Cols, from: u32, to: u32, filters: [Filter], grain: Grain = GRAIN) -> Totals needs { std.tasks.Tasks } {
+    with_shelf(SHELF_BYTES) { m =>
+        let first = headline(s, c, from, to, filters, m, grain)
+        assert headline(s, c, from, to, filters, m, grain) == first
+        first
+    }
+}
+
+fn twice_insights(s: Store, c: Cols, from: u32, to: u32, clock: [Shift], goals: [Goal], filters: [Filter], grain: Grain = GRAIN) -> Insights needs { std.tasks.Tasks } {
+    with_shelf(SHELF_BYTES) { m =>
+        let first = insights(s, c, from, to, clock, goals, filters, m, grain)
+        assert insights(s, c, from, to, clock, goals, filters, m, grain) == first
+        first
+    }
+}
+
+fn twice_journeys(s: Store, c: Cols, from: u32, to: u32, filters: [Filter], length: u64, limit: u64, grain: Grain = GRAIN) -> Journeys needs { std.tasks.Tasks } {
+    with_shelf(SHELF_BYTES) { m =>
+        let first = journeys(s, c, from, to, filters, length, limit, m, grain)
+        assert journeys(s, c, from, to, filters, length, limit, m, grain) == first
+        first
+    }
+}
+
+test "a site that keeps growing never gets an outdated answer from the shelf" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        // About four months, so visitors get new numbers a few times, with visits of several events in between.
+        let all = Store.new(1)
+        let hits: Vec<Hit> = []
+        let x = seed * 2 + 1
+        let ts: u32 = 1_700_000_000
+        for _ in 0..260 {
+            x = std.hash.wymix(x, 0x9E3779B97F4A7C15) | 1
+            ts += (x % (if (x >> 40) % 3 == 0 { 120_000u64 } else { 1500 })).to_u32()
+            let who = (x >> 12) % 7
+            hits.push(Hit { ts, visitor: who + 1, texts: [
+                "/p${(x >> 20) % (if (x >> 50) % 2 == 0 { 70u64 } else { 6 })}", if (x >> 28) % 4 == 0 { "e${(x >> 32) % 3}" } else { "" }, "s${(x >> 36) % 4}", "", "C${who % 5}", "b", "o", "d",
+            ] })
+        }
+        let clocks: [Vec<Shift>; 3] = [
+            [Shift { at: 0, offset: -18_000 }, Shift { at: hits[130].ts, offset: -14_400 }], [Shift { at: 0, offset: 0 }], [Shift { at: 0, offset: 34_200 }],
+        ]
+        let goals: Vec<Goal> = [Goal { name: "g", steps: [step("page", "/p*"), step("event", "e1"), step("page", "/p3")] }]
+        let sets: Vec<Vec<Filter>> = [[], [Filter { dim: EXIT, value: "/p2" }], [Filter { dim: PAGE, value: "/p4" }]]
+        let grain = Grain { rows: 9, visits: 4 }
+        with_shelf(SHELF_BYTES) { m =>
+            let done: u64 = 0
+            // Ranges that ended "now" when they were first asked for, which are asked for again as the site grows.
+            let ranges: Vec<(u32, u32)> = []
+            while done < hits.len() {
+                // Often only a few more, so that visits are caught halfway.
+                x = std.hash.wymix(x, 0x9E3779B97F4A7C15) | 1
+                for _ in 0..if (x >> 3) % 2 == 0 { 3u64 } else { 1 + (x >> 4) % 30 } { if done < hits.len() { all.add(hits[done]); done += 1 } }
+                let c = Cols.of(all)
+                defer c.close()
+                ranges.push((hits[if (x >> 8) % 3 == 0 { (x >> 12) % done } else { 0 }].ts, hits[done - 1].ts + 1))
+                for back in 1..=std.num.min(3u64, ranges.len()) {
+                    let (from, to) = ranges[ranges.len() - back]
+                    x = std.hash.wymix(x, 0x9E3779B97F4A7C15) | 1
+                    let clock = clocks[(x >> 16) % 3].view_of()
+                    let step = [500_000u32, 700_000][(x >> 20) % 2]
+                    let points: Vec<u32> = [from]
+                    while points[points.len() - 1] / step < (to - 1) / step { points.push((points[points.len() - 1] / step + 1) * step) }
+                    let limit = [1u64, 3, 200][(x >> 44) % 3]
+                    let f = sets[(x >> 24) % 3].clone()
+                    let filters = f.view_of()
+                    let ask = Ask { points, to, filters: f.clone(), limit }
+                    with_shelf(0) { none =>
+                        assert answer(all, c, ask, m, grain) == answer(all, c, ask, none, grain)
+                        assert headline(all, c, from, to, filters, m, grain) == headline(all, c, from, to, filters, none)
+                        assert insights(all, c, from, to, clock, goals.view_of(), filters, m, grain) == insights(all, c, from, to, clock, goals.view_of(), filters, none)
+                        assert journeys(all, c, from, to, filters, 2, limit, m, grain) == journeys(all, c, from, to, filters, 2, limit, none)
+                    }
+                }
+            }
+            let kept = std.sync.Shared.with_mutex(m.shelf, { mut s => s.len() })
+            assert kept > 5
+        }
+    }
+}
+
+/// The views that are kept for piece `lo`, if it is still there.
+fn views_of(m: Memo, lo: u64) -> Option<u64> {
+    let .Some(f) = m.find(m.key(lo, lo + 1, "x")) else { return .None }
+    let views: Option<u64> = std.sync.Shared.with(f, { f => if f is .Totals(t) { .Some(t.views) } else { .None } })
+    std.sync.Shared.release(move f)
+    views
+}
+
+test "the shelf stays within its room and lets go of what isn't used" {
+    // Each of these takes 264 bytes.
+    with_shelf(1000) { m =>
+        for k in 0..3u64 { m.keep(m.key(k, k + 1, "x"), .Totals(Totals { views: k })) }
+        assert views_of(m, 0) == .Some(0) && views_of(m, 1) == .Some(1) && views_of(m, 2) == .Some(2)
+        // The first is used again, so the second has to go.
+        assert views_of(m, 0) == .Some(0)
+        m.keep(m.key(3, 4, "x"), .Totals(Totals { views: 3 }))
+        assert views_of(m, 1).is_none() && views_of(m, 0) == .Some(0) && views_of(m, 2) == .Some(2) && views_of(m, 3) == .Some(3)
+        // The same again replaces it, and something too large changes nothing.
+        m.keep(m.key(3, 4, "x"), .Totals(Totals { views: 9 }))
+        m.keep(m.key(4, 5, "x"), .Paths([Vec.filled(100, (Trail {}, 1u32))]))
+        assert views_of(m, 3) == .Some(9) && views_of(m, 0) == .Some(0) && views_of(m, 4).is_none()
+        std.sync.Shared.with_mutex(m.shelf, { mut s =>
+            assert s.len() == 3 && s.bytes == 3 * 264
+            assert !s.tidy(SHELF_NS)
+        })
+        assert views_of(m, 2) == .Some(2)
+        std.sync.Shared.with_mutex(m.shelf, { mut s =>
+            assert s.tidy(SHELF_NS + 1) && s.len() == 1 && s.bytes == 264
+        })
+        assert views_of(m, 2) == .Some(2)
+        std.sync.Shared.with_mutex(m.shelf, { mut s =>
+            assert s.tidy(SHELF_NS * 3) && s.len() == 0 && s.bytes == 0
+        })
+    }
+}
+
+test "a site whose old events were deleted never gets what was found before" {
+    provide { Fake } {
+        let state = open_state("/data")?
+        ten_days(mut state)?
+        let inbox = std.sync.Shared.new_mutex(state.inbox())
+        defer std.sync.Shared.release_mutex(move inbox)
+        let desk = std.sync.Shared.new_mutex(Desk {})
+        defer std.sync.Shared.release_mutex(move desk)
+        let readings = std.sync.Shared.new_mutex(Readings.new())
+        defer std.sync.Shared.release_mutex_with(move readings) { move r => r.close() }
+        let id = state.sites[0].info.id.clone()
+        let names: Vec<str> = []
+        for turn in 0..3 {
+            let look = state.look(id, desk, readings, inbox, 0)?
+            names.push(look.memo.site.clone())
+            look.close()
+            state.come_home(desk, readings)
+            if turn == 1 {
+                state.keep(0, 5)?
+                assert trim_now(mut state, START + 10 * DAY_SECONDS).is_empty()
+                assert state.sites[0].store.len() < 10
+            }
+        }
+        assert names[0] == names[1] && names[1] != names[2]
+    }
+}
+
+/// An event where every text but the event's name is `name`.
+fn plain(ts: u32, visitor: u64, name: str) -> Hit {
+    let texts: Vec<str> = []
+    for d in 0..DIMS { texts.push(if d == EVENT { "" } else { name.clone() }) }
+    Hit { ts, visitor, texts }
+}
+
+test "a visit that goes on after a range has ended still changes its last page there" {
+    provide { std.tasks.PoolTasks } {
+        with_shelf(SHELF_BYTES) { m =>
+            let s = Store.new(1)
+            let start: u32 = 1_700_000_000
+            let exits: Vec<str> = []
+            for k in 0..4u32 {
+                s.add(plain(start + k * 100, if k == 1 { 2 } else { 1 }, "/$k"))
+                let c = Cols.of(s)
+                defer c.close()
+                // Just the first event, whose visit ends on whichever page is the latest.
+                exits.push(answer(s, c, Ask { points: [start], to: start + 1, filters: [], limit: 5 }, m).panels[EXIT][0].name.clone())
+            }
+            assert exits == ["/0", "/0", "/2", "/3"]
+        }
+    }
+}
+
+test "a name that only leads later is counted right in pieces that were found before" {
+    provide { std.tasks.PoolTasks } {
+        with_shelf(SHELF_BYTES) { m =>
+            let s = Store.new(1)
+            let start: u32 = 1_700_000_000
+            // More names than are counted for good measure, each twice, and one that nobody would think of yet.
+            for k in 0..120u32 { s.add(plain(start + k, k.to_u64() + 1, "n${k % 60}")) }
+            for k in 0..5u32 { if k % 4 == 0 { s.add(plain(start + 200 + k, 500 + k.to_u64(), "late")) } }
+            let ask = Ask { points: [start], to: std.u32.MAX, filters: [], limit: 1 }
+            let grain = Grain { rows: 9, visits: 4 }
+            // The first piece goes on the shelf while the name is still the last of many.
+            s.add(plain(start + 2_600_000, 999, "n0"))
+            let early = Cols.of(s)
+            assert answer(s, early, ask, m, grain).panels[PAGE][0].name == "n0"
+            early.close()
+            for month in 1..4u32 {
+                for k in 0..10u32 { s.add(plain(start + month * 2_600_000 + 10 + k, k.to_u64() / 2 + 1, "late")) }
+                let c = Cols.of(s)
+                defer c.close()
+                for _ in 0..2 {
+                    let got = answer(s, c, ask, m, grain)
+                    for d in 0..=EXIT {
+                        if d == EVENT { continue }
+                        let row = got.panels[d][0].clone()
+                        assert row.name == "late" && row.visitors == 2 + 5 * month.to_u64()
+                        assert row.count == 2 + (if d == PAGE { 10u64 } else { 5 }) * month.to_u64()
+                    }
+                }
+            }
+        }
+    }
+}

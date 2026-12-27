@@ -166,6 +166,8 @@ priv fn upkeep(inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, desk: std.sync.Sha
         })
         std.sync.Shared.with(turns, { t => t.leave_alone() })
         report(problems)
+        let clock = std.sys.Clock.now()
+        if std.sync.Shared.with_mutex(readings, { mut r => std.sync.Shared.with_mutex(r.shelf, { mut s => s.tidy(clock) }) }) { quiet = 0 }
         if quiet == QUIET_ROUNDS { hand_back() }
         quiet += 1
     }

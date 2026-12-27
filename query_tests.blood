@@ -114,14 +114,14 @@ test "every number matches a slow and obvious recount" (seed: u64) {
         for filters in sets {
             let rows = matching(s, from, to, filters.view_of())
             let ask = Ask { points: points.clone(), to, filters: filters.clone(), limit: 50 }
-            let got = answer(s, c, ask)
+            let got = twice_answer(s, c, ask)
             // However the work is cut up, the answer is the same.
             for grain in [Grain { rows: 1, visits: 1 }, Grain { rows: 7, visits: 3 }, Grain { rows: 40, visits: 11 }] {
-                assert answer(s, c, ask, grain) == got
-                assert headline(s, c, from, to, filters.view_of(), grain) == got.totals
+                assert twice_answer(s, c, ask, grain) == got
+                assert twice_headline(s, c, from, to, filters.view_of(), grain) == got.totals
             }
             assert got.totals == slow_totals(s, rows.view_of())
-            assert got.totals == headline(s, c, from, to, filters.view_of())
+            assert got.totals == twice_headline(s, c, from, to, filters.view_of())
             for p in 0..points.len() {
                 let end = if p + 1 < points.len() { points[p + 1] } else { to }
                 let inside: Vec<u64> = rows.filter { i => s.ts[i] >= points[p] && s.ts[i] < end }
@@ -131,7 +131,7 @@ test "every number matches a slow and obvious recount" (seed: u64) {
             // With this many points the work takes several waves, and visits go on from one to the next.
             let fine: Vec<u32> = []
             for k in 0..150 { fine.push(from + (to - from) / 150 * k.to_u32()) }
-            let close = answer(s, c, Ask { points: fine.clone(), to, filters: filters.clone(), limit: 50 }, Grain { rows: 1, visits: 5 })
+            let close = twice_answer(s, c, Ask { points: fine.clone(), to, filters: filters.clone(), limit: 50 }, Grain { rows: 1, visits: 5 })
             assert close.totals == got.totals && close.panels == got.panels
             for p in 0..fine.len() {
                 let end = if p + 1 < fine.len() { fine[p + 1] } else { to }
@@ -165,7 +165,7 @@ test "every panel is right when all of them have many names" (seed: u64) {
         defer c.close()
         let rows = matching(s, 0, std.u32.MAX, [])
         for grain in [GRAIN, Grain { rows: 5, visits: 3 }] {
-            let got = answer(s, c, Ask { points: [s.ts[0]], to: std.u32.MAX, filters: [], limit: 60 }, grain)
+            let got = twice_answer(s, c, Ask { points: [s.ts[0]], to: std.u32.MAX, filters: [], limit: 60 }, grain)
             for d in 0..=EXIT {
                 let want = slow_panel(s, rows.view_of(), d)
                 assert got.panels[d].len() == want.len() && want.len() > 25
@@ -181,9 +181,9 @@ test "panels keep only the leaders" {
         let c = Cols.of(s)
         defer c.close()
         let ask = Ask { points: [s.ts[0]], to: std.u32.MAX, filters: [], limit: 50 }
-        let all = answer(s, c, ask)
+        let all = twice_answer(s, c, ask)
         ask.limit = 3
-        let few = answer(s, c, ask)
+        let few = twice_answer(s, c, ask)
         for d in 0..=EXIT {
             assert few.panels[d].len() == std.num.min(3u64, all.panels[d].len())
             for k in 0..few.panels[d].len() { assert few.panels[d][k] == all.panels[d][k] }
@@ -197,7 +197,7 @@ test "an empty site and an empty range answer zero" {
         for s in [Store.new(1), traffic(1, 20)] {
             let c = Cols.of(s)
             defer c.close()
-            assert answer(s, c, none).totals == Totals {}
+            assert twice_answer(s, c, none).totals == Totals {}
             assert live(s, c, std.u32.MAX).visitors == 0
         }
     }

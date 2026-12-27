@@ -99,18 +99,76 @@ priv fn sort_trails(all: [Trail], length: u64) -> Sorted {
 }
 
 /// Counts how many visits began with each path of `length` steps. Shorter visits aren't in any path.
+pub fn journeys(s: Store, c: Cols, from: u32, to: u32, filters: [Filter], length: u64, limit: u64, memo: Memo, grain: Grain = GRAIN) -> Journeys needs { std.tasks.Tasks } {
+    let piles: Vec<Pile> = []
+    for _ in 0..PILES { piles.push(Pile.new()) }
+    let (lo, hi) = rows_of(c, from, to)
+    for piece in periods(c, lo, hi, grain) {
+        let keeps = settled(c, piece.1, by_exit(filters))
+        if !keeps {
+            deal_trails(s, c, span_rows(c, piece.0, piece.1, grain), filters, length, mut piles)
+            continue
+        }
+        let key = memo.key(piece.0, piece.1, "paths $length ${filter_text(filters)}")
+        if memo.find(key) is .Some(f) {
+            std.sync.Shared.with(f, { f => if f is .Paths(lists) { add_paths(mut piles, lists.view_of()) } })
+            std.sync.Shared.release(move f)
+            continue
+        }
+        let own: Vec<Pile> = []
+        for _ in 0..PILES { own.push(Pile.new()) }
+        deal_trails(s, c, span_rows(c, piece.0, piece.1, grain), filters, length, mut own)
+        let lists = std.tasks.par_map_dynamic(own, 1) { p =>
+            let list: Vec<(Trail, u32)> = Vec.with_capacity(p.used)
+            for x in p.slots { if x.1 != 0 { list.push(x) } }
+            list
+        }
+        add_paths(mut piles, lists.view_of())
+        memo.keep(key, .Paths(lists))
+    }
+    let parts = std.tasks.par_map_dynamic(piles, 1) { p =>
+        let best: Vec<(Trail, u32)> = []
+        for x in p.slots { if x.1 != 0 { best.insert_top_k(x, limit) { a, b => busier(a, b) } } }
+        (p.total, best)
+    }
+    let out = Journeys {}
+    let best: Vec<(Trail, u32)> = []
+    for p in parts {
+        out.visits += p.0
+        for x in p.1 { best.insert_top_k(x, limit) { a, b => busier(a, b) } }
+    }
+    for x in best {
+        let steps: Vec<Step> = []
+        for k in 0..length {
+            let step = x.0.at(k)
+            let dim = if step & 1 == 1 { EVENT } else { PAGE }
+            steps.push(Step { by: if dim == EVENT { "event" } else { "page" }, value: s.dicts[dim].text((step >> 1).to_u64()) })
+        }
+        out.paths.push(Journey { steps, visits: x.1.to_u64() })
+    }
+    out
+}
+
+/// Adds paths that were counted before, a list for each pile.
+priv fn add_paths(mut piles: Vec<Pile>, lists: [Vec<(Trail, u32)>]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut piles, 1) { h, mut one =>
+        for x in lists[h] {
+            one[0].add(x.0, x.1)
+            one[0].total += x.1.to_u64()
+        }
+    }
+}
+
+/// Adds the path of each visit in a piece.
 ///
 /// Each chunk of visits reads only the rows that can hold them. Full trails are then dealt out by hash, so that equal
 /// ones meet on the same core and each core's leaders are true leaders.
-pub fn journeys(s: Store, c: Cols, from: u32, to: u32, filters: [Filter], length: u64, limit: u64, grain: Grain = GRAIN) -> Journeys needs { std.tasks.Tasks } {
-    let span = span_of(c, from, to, grain)
+priv fn deal_trails(s: Store, c: Cols, span: Span, filters: [Filter], length: u64, mut piles: Vec<Pile>) needs { std.tasks.Tasks } {
     let keep = chosen(s, c, span, filters)
-    let rows = chunks(span.lo, span.hi, grain.rows / 4 + 1)
+    let rows = chunks(span.lo, span.hi, span.grain.rows / 4 + 1)
     let (visit_of, page, event_of) = (c.col(C_VISIT), c.col(C_PAGE), c.col(C_EVENT))
     let ranges = std.tasks.par_map_dynamic(rows, 1) { r => range_of(visit_of, r.0, r.1) }
-    let piles: Vec<Pile> = []
-    for _ in 0..PILES { piles.push(Pile.new()) }
-    let visits = chunks(span.base, span.base + span.visits, grain.visits / 2 + 1)
+    let visits = chunks(span.base, span.base + span.visits, span.grain.visits / 2 + 1)
     let at: u64 = 0
     while at < visits.len() {
         let end = wave_end(at, visits.len())
@@ -140,25 +198,4 @@ pub fn journeys(s: Store, c: Cols, from: u32, to: u32, filters: [Filter], length
         }
         at = end
     }
-    let parts = std.tasks.par_map_dynamic(piles, 1) { p =>
-        let best: Vec<(Trail, u32)> = []
-        for x in p.slots { if x.1 != 0 { best.insert_top_k(x, limit) { a, b => busier(a, b) } } }
-        (p.total, best)
-    }
-    let out = Journeys {}
-    let best: Vec<(Trail, u32)> = []
-    for p in parts {
-        out.visits += p.0
-        for x in p.1 { best.insert_top_k(x, limit) { a, b => busier(a, b) } }
-    }
-    for x in best {
-        let steps: Vec<Step> = []
-        for k in 0..length {
-            let step = x.0.at(k)
-            let dim = if step & 1 == 1 { EVENT } else { PAGE }
-            steps.push(Step { by: if dim == EVENT { "event" } else { "page" }, value: s.dicts[dim].text((step >> 1).to_u64()) })
-        }
-        out.paths.push(Journey { steps, visits: x.1.to_u64() })
-    }
-    out
 }

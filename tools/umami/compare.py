@@ -13,7 +13,8 @@ A goal, a funnel and returning visitors are checked as well, using the goals tha
 follows a funnel for a limited time, so it is given longer than the range. It looks at the first events of a visit
 for a journey, repeats included, while Bloodcount skips repeats first, so journeys are timed but not compared.
 With ClickHouse, Umami estimates most visitor counts, so those can be about 1% off.
-Each time is the middle of several runs after two warm-up runs.
+Each time is the middle of several runs after two warm-up runs. Bloodcount keeps what it found about months that have ended,
+so these are its times for a range that was asked about before. The README has those for a first time.
 """
 import http.client, json, statistics, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor

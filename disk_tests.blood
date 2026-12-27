@@ -260,8 +260,8 @@ test "months of traffic read the same from files as from memory, whenever it res
         let utc: Vec<Shift> = [Shift { at: 0, offset: 0 }]
         for from in [0u64, 60, 200, 390] {
             let ask = Ask { points: [s.ts[from]], to: s.ts[399], filters: [], limit: 50 }
-            assert answer(kept, f, ask) == answer(s, c, ask)
-            assert insights(kept, f, s.ts[from], s.ts[399], utc.view_of(), [], []) == insights(s, c, s.ts[from], s.ts[399], utc.view_of(), [], [])
+            assert twice_answer(kept, f, ask) == twice_answer(s, c, ask)
+            assert twice_insights(kept, f, s.ts[from], s.ts[399], utc.view_of(), [], []) == twice_insights(s, c, s.ts[from], s.ts[399], utc.view_of(), [], [])
         }
     }
 }

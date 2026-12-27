@@ -1,0 +1,141 @@
+/// Keeps what questions found about the past, so that it is worked out only once.
+///
+/// A question is answered in pieces that end where visitors get new numbers; see `periods`. Events only ever arrive at
+/// the end, so what was found in a piece that has ended stays true, and only the newest piece has to be read again. All
+/// of this is in memory and can be thrown away at any time.
+namespace bloodcount
+
+/// What was found in one piece. Everything in it can be added to what was found in others.
+pub enum Found {
+    Totals(Totals),
+    Part(Part),
+    Habits(Habits),
+    /// For each pile, how many visits took each path.
+    Paths(Vec<Vec<(Trail, u32)>>),
+}
+
+linear struct Slot { key: [u8; 32], bytes: u64, turn: u64, used_at: u64, found: std.sync.Shared<Found> }
+
+pub linear struct Shelf {
+    slots: Vec<Slot>,
+    /// How much the slots take, and how much they may.
+    pub bytes: u64,
+    room: u64,
+    /// Goes up with every use, to find what hasn't been used for longest.
+    turn: u64,
+    now: u64,
+}
+
+pub const SHELF_BYTES: u64 = 64 << 20
+/// What nobody asks for is let go after this many nanoseconds.
+pub const SHELF_NS: u64 = 600_000_000_000
+
+pub fn Shelf.new(room: u64) -> Shelf { Shelf { slots: Vec.new_linear<Slot>(), bytes: 0, room, turn: 0, now: 0 } }
+
+pub fn Shelf.close(move s: Shelf) {
+    let Shelf { slots, .. } = move s
+    slots.drain_with { move x => x.close() }
+}
+
+priv fn Slot.close(move x: Slot) {
+    let Slot { found, .. } = move x
+    std.sync.Shared.release(move found)
+}
+
+pub fn Shelf.len(s: Shelf) -> u64 { s.slots.len_linear() }
+
+priv fn Shelf.place(s: Shelf, key: [u8; 32]) -> Option<u64> {
+    let all = s.slots.view_linear()
+    for k in 0..all.len { if all[k].key == key { return .Some(k) } }
+    .None
+}
+
+priv fn Shelf.drop_at(mut s: Shelf, k: u64) {
+    let x = s.slots.swap_remove(k) catch { std.NotFound {} => return }
+    s.bytes -= x.bytes
+    x.close()
+}
+
+/// Lets go of what hasn't been used for a while, and says whether there was any. `now` is in nanoseconds.
+pub fn Shelf.tidy(mut s: Shelf, now: u64) -> bool {
+    s.now = now
+    let dropped = false
+    let k: u64 = 0
+    while k < s.slots.len_linear() {
+        let used_at = s.slots.view_linear()[k].used_at
+        if now > used_at && now - used_at > SHELF_NS {
+            s.drop_at(k)
+            dropped = true
+        } else { k += 1 }
+    }
+    dropped
+}
+
+pub fn Found.bytes(f: Found) -> u64 {
+    match f {
+        .Totals(_) => 64
+        .Part(p) => {
+            let n = p.points.len() * 24
+            for x in p.counts { n += x.len() * 4 }
+            for x in p.people { n += x.len() * 8 }
+            n
+        }
+        .Habits(h) => 2048 + h.days.len() * 300
+        .Paths(piles) => {
+            let n: u64 = 0
+            for p in piles { n += p.len() * 32 }
+            n
+        }
+    }
+}
+
+/// The site a question is about, and where to keep what is found out about it. `site` changes whenever its rows get other
+/// numbers.
+pub linear struct Memo { pub shelf: std.sync.Shared<std.sync.Mutex<Shelf>>, pub site: str }
+
+pub fn Memo.new(shelf: std.sync.Shared<std.sync.Mutex<Shelf>>, site: str) -> Memo { Memo { shelf: shelf.share(), site: site.clone() } }
+
+pub fn Memo.close(move m: Memo) {
+    let Memo { shelf, .. } = move m
+    std.sync.Shared.release_mutex_with(move shelf) { move s => s.close() }
+}
+
+/// `what` must say everything the result depends on apart from the site and its rows `lo..hi`.
+fn Memo.key(m: Memo, lo: u64, hi: u64, what: str) -> [u8; 32] { std.hash.blake3("${m.site} $lo $hi $what") }
+
+/// What was found before, if it is still here.
+fn Memo.find(m: Memo, key: [u8; 32]) -> Option<std.sync.Shared<Found>> {
+    std.sync.Shared.with_mutex(m.shelf, { mut s =>
+        let .Some(k) = s.place(key) else { return .None }
+        s.turn += 1
+        s.slots[k].turn = s.turn
+        s.slots[k].used_at = s.now
+        .Some(s.slots.view_linear()[k].found.share())
+    })
+}
+
+/// Keeps something, in place of what had the same key. Makes room by letting go of what hasn't been used for longest.
+fn Memo.keep(m: Memo, key: [u8; 32], move found: Found) {
+    let bytes = found.bytes() + 200
+    std.sync.Shared.with_mutex(m.shelf, { mut s =>
+        // Something this large would push out nearly everything else.
+        if bytes > s.room / 2 { return }
+        if s.place(key) is .Some(k) { s.drop_at(k) }
+        while s.bytes + bytes > s.room {
+            let oldest: u64 = 0
+            let all = s.slots.view_linear()
+            for k in 1..all.len { if all[k].turn < all[oldest].turn { oldest = k } }
+            s.drop_at(oldest)
+        }
+        s.turn += 1
+        s.bytes += bytes
+        s.slots.push_linear(Slot { key, bytes, turn: s.turn, used_at: s.now, found: std.sync.Shared.new(move found) })
+    })
+}
+
+/// The filters as part of a key.
+fn filter_text(filters: [Filter]) -> str {
+    let out = ""
+    for f in filters { out.push("${f.dim}/${f.value.len()}/${f.value} ") }
+    out
+}

@@ -31,9 +31,9 @@ test "journeys match a slow and obvious recount" (seed: u64) {
             let rows = matching(s, from, to, filters.view_of())
             for length in 1..=LONGEST_JOURNEY {
                 let want = slow_journeys(s, rows.view_of(), length)
-                let got = journeys(s, c, from, to, filters.view_of(), length, 200)
+                let got = twice_journeys(s, c, from, to, filters.view_of(), length, 200)
                 for grain in [Grain { rows: 1, visits: 1 }, Grain { rows: 9, visits: 4 }, Grain { rows: 100, visits: 7 }] {
-                    assert journeys(s, c, from, to, filters.view_of(), length, 200, grain) == got
+                    assert twice_journeys(s, c, from, to, filters.view_of(), length, 200, grain) == got
                 }
                 assert got.paths.len() == want.len()
                 let sum: u64 = 0
@@ -45,12 +45,12 @@ test "journeys match a slow and obvious recount" (seed: u64) {
                     sum += got.paths[k].visits
                 }
                 assert got.visits == sum
-                let few = journeys(s, c, from, to, filters.view_of(), length, 3)
+                let few = twice_journeys(s, c, from, to, filters.view_of(), length, 3)
                 assert few.visits == got.visits && few.paths.len() == std.num.min(3u64, got.paths.len())
                 for k in 0..few.paths.len() { assert few.paths[k] == got.paths[k] }
             }
         }
-        assert journeys(s, c, 0, 10, [], 3, 5) == Journeys {}
+        assert twice_journeys(s, c, 0, 10, [], 3, 5) == Journeys {}
     }
 }
 
