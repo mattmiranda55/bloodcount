@@ -12,6 +12,7 @@ not, so its visitors, visits and bounces are a little lower. PostgreSQL must use
 A goal, a funnel and returning visitors are checked as well, using the goals that `bloodcount demo` sets up. Umami only
 follows a funnel for a limited time, so it is given longer than the range. It looks at the first events of a visit
 for a journey, repeats included, while Bloodcount skips repeats first, so journeys are timed but not compared.
+With ClickHouse, Umami estimates most visitor counts, so those can be about 1% off.
 Each time is the middle of several runs after two warm-up runs.
 """
 import http.client, json, statistics, sys, threading, time

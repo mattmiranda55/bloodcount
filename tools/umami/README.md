@@ -15,7 +15,10 @@ Loads the same events into both and times the same dashboard.
    psql -d umami -c 'vacuum analyze'
    ```
 
-4. Start both servers and compare. The loader makes a share link called `benchNAME`, so no login is needed.
+4. To compare with ClickHouse as well, create Umami's tables in it from `db/clickhouse/schema.sql`, load the events with
+   `load-clickhouse.sql`, and start Umami with `CLICKHOUSE_URL` set. It still needs PostgreSQL for the list of websites, so
+   do step 3 too.
+5. Start both servers and compare. The loader makes a share link called `benchNAME`, so no login is needed.
 
    ```sh
    python3 tools/umami/compare.py http://localhost:4700 SITE_ID http://localhost:3000 bench1

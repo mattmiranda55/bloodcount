@@ -133,6 +133,23 @@ visitors or journeys. Those are separate reports, with these times for 30 days o
 | Returning visitors | 10,641 ms |
 | Journeys with three steps | 8,117 ms |
 
+Umami can also keep its events in ClickHouse, a database made for this kind of question. With version 25.8, the one Umami
+is tested with, on the same computer:
+
+| | Bloodcount | Umami with ClickHouse | |
+|---|---|---|---|
+| 7-day dashboard, 1 million events | 13 ms | 127 ms | 10 times |
+| 30-day dashboard, 1 million events | 37 ms | 227 ms | 6 times |
+| 90-day dashboard, 1 million events | 58 ms | 301 ms | 5 times |
+| 7-day dashboard, 10 million events | 54 ms | 256 ms | 5 times |
+| 30-day dashboard, 10 million events | 148 ms | 659 ms | 4 times |
+| 90-day dashboard, 10 million events | 411 ms | 1,350 ms | 3 times |
+| Disk for 10 million events | 0.29 GB | 1.6 GB | 5 times |
+
+Its separate reports took 0.1 to 2.5 s for 30 days of 10 million events. Umami estimates most visitor counts there, so
+they are up to about 1% off. Counted exactly, ClickHouse gives the same numbers as Bloodcount. It received about 110 events a
+second, because Umami then writes each on its own. For busy sites Umami can put Kafka in between, which wasn't tested.
+
 What to keep in mind:
 
 - Bloodcount works out each of these answers afresh here. Asked the same again within a few seconds, it takes about 1 ms.
@@ -143,7 +160,6 @@ What to keep in mind:
 - PostgreSQL had the settings in `tools/umami/tune.sql`. Fewer parallel workers, to suit 4 cores, made about 4% difference.
 - Umami ran as one process, which uses one core to receive events. Four at once received about 840 a second. Its events
   carried the token its own script sends, which saves it some work.
-- Umami can use ClickHouse for large sites, which should be much faster than PostgreSQL. That wasn't tested.
 - Umami saves each event before it replies. Bloodcount replies first and saves about 0.2 seconds later.
 
 `tools/umami` has everything needed to repeat this.
