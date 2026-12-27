@@ -156,23 +156,24 @@ The same made-up events in Bloodcount, [Umami](https://github.com/umami-software
 
 | 10 million events | Bloodcount | Plausible | Matomo | GoatCounter |
 |---|---|---|---|---|
-| 7 days, first time | 44 ms | 143 ms | 119 ms | 21 ms |
-| 30 days, first time | 134 ms | 412 ms | 149 ms | 45 ms |
-| 90 days, first time | 286 ms | 905 ms | 199 ms | 66 ms |
-| 7 days, after that | 26 ms | 128 ms | 46 ms | 17 ms |
-| 30 days, after that | 74 ms | 407 ms | 47 ms | 69 ms |
-| 90 days, after that | 74 ms | 890 ms | 79 ms | 126 ms |
+| 7 days, first time | 36 ms | 203 ms | 76 ms | 18 ms |
+| 30 days, first time | 112 ms | 590 ms | 78 ms | 53 ms |
+| 90 days, first time | 279 ms | 1,335 ms | 136 ms | 98 ms |
+| 7 days, after that | 30 ms | 188 ms | 65 ms | 29 ms |
+| 30 days, after that | 69 ms | 590 ms | 81 ms | 100 ms |
+| 90 days, after that | 72 ms | 1,394 ms | 130 ms | 190 ms |
 
-- **Matomo and GoatCounter are as fast or faster for a plain overview,** because they read totals that were prepared before.
-  That has a price. Matomo spent 236 s on 90 days of reports, which are only as new as their last run, and 19 s when asked
-  for one country. GoatCounter keeps no separate page views at all, so it can't filter by country, count a site's visitors, or
-  show goals or journeys.
+- **The first time, GoatCounter opens a plain overview faster, and so does Matomo from 30 days on,** because they read totals
+  that were prepared before. After that Bloodcount is as fast or faster. Prepared totals have a price. Matomo spent 236 s on
+  90 days of reports, which are only as new as their last run, and 20 s when asked for one country. One of its first answers
+  took 45 s, because the reports for those days had to be made again. GoatCounter keeps no separate page views at all, so
+  it can't filter by country, count a site's visitors, or show goals or journeys.
 - Matomo's page views and visits matched exactly. It doesn't count visitors for a range unless told to. Plausible estimates
   visitors and visits, so those are up to about 1% off. GoatCounter's total matched what these events should add up to.
-- **Bloodcount has become faster since:** in a later test of only Bloodcount, first times were 35 to 54% shorter for these
-  three ranges. The charts and tables here and below still show the older version, because the others weren't measured again.
-- Bloodcount's times are for its whole page, the others' for the requests their overview sends. It was measured next to each
-  of them, and its own times differed by up to a quarter, so the charts show the middle of all runs.
+- Bloodcount's times are for its whole page, the others' for the requests their overview sends. Each platform was measured
+  in three rounds with a freshly started Bloodcount next to it, and the middle is shown. For Bloodcount that is the middle of
+  all 13 rounds, in which its first 90 days took 185 to 372 ms, because this cloud computer isn't equally fast all the time.
+- Receiving events and disk use were measured earlier. Nothing about them has changed in Bloodcount since.
 - Plausible stored its events in ClickHouse 25.8, Matomo in MariaDB 10.11 with a 4 GB cache, and GoatCounter in PostgreSQL
   18, where it was much faster than with its usual SQLite.
 - Every received event was found in the database afterwards, for all but GoatCounter, whose totals don't allow an exact check.
@@ -186,19 +187,19 @@ Umami 3.5.1 with PostgreSQL 18, on that same Linux computer. It is much slower t
 these times with those. Page views, views per day, visitors per page, goals and funnels matched exactly, and so did
 returning visitors where both follow the same people.
 
-| | Bloodcount, first time | After that | Umami | |
-|---|---|---|---|---|
-| 7-day dashboard, 1 million events | 14 ms | 5 ms | 306 ms | 22 to 61 times |
-| 30-day dashboard, 1 million events | 28 ms | 13 ms | 1,066 ms | 38 to 82 times |
-| 90-day dashboard, 1 million events | 60 ms | 10 ms | 2,650 ms | 44 to 265 times |
-| 7-day dashboard, 10 million events | 50 ms | 31 ms | 2,548 ms | 51 to 82 times |
-| 30-day dashboard, 10 million events | 172 ms | 87 ms | 10,357 ms | 60 to 119 times |
-| 90-day dashboard, 10 million events | 351 ms | 88 ms | 33,182 ms | 95 to 377 times |
-| Events received a second, 64 connections | about 128,000 | | about 340 | 370 times |
-| Disk for 10 million events | 0.29 GB | | 9.1 GB | 31 times |
+| | Bloodcount, first time | After that | Umami, first time | After that | |
+|---|---|---|---|---|---|
+| 7-day dashboard, 1 million events | 11 ms | 5 ms | 427 ms | 423 ms | 40 and 80 times |
+| 30-day dashboard, 1 million events | 26 ms | 15 ms | 1,476 ms | 1,433 ms | 58 and 96 times |
+| 90-day dashboard, 1 million events | 48 ms | 10 ms | 4,172 ms | 4,088 ms | 88 and 393 times |
+| 7-day dashboard, 10 million events | 36 ms | 30 ms | 2,436 ms | 2,385 ms | 67 and 78 times |
+| 30-day dashboard, 10 million events | 112 ms | 69 ms | 11,513 ms | 10,590 ms | 103 and 153 times |
+| 90-day dashboard, 10 million events | 279 ms | 72 ms | 31,574 ms | 31,172 ms | 113 and 434 times |
+| Events received a second, 64 connections | about 128,000 | | about 340 | | 370 times |
+| Disk for 10 million events | 0.29 GB | | 9.1 GB | | 31 times |
 
 Bloodcount's times are for its whole page. Umami's are for its overview page, which doesn't have goals, returning
-visitors or journeys. Those are separate reports, with these times for 30 days of 10 million events:
+visitors or journeys. Those are separate reports, with these times for 30 days of 10 million events, measured earlier:
 
 | Umami report | Time |
 |---|---|
@@ -211,15 +212,15 @@ visitors or journeys. Those are separate reports, with these times for 30 days o
 Umami can also keep its events in ClickHouse, a database made for this kind of question. With version 25.8, the one Umami
 is tested with, on the same computer:
 
-| | Bloodcount, first time | After that | Umami with ClickHouse | |
-|---|---|---|---|---|
-| 7-day dashboard, 1 million events | 14 ms | 5 ms | 133 ms | 10 to 27 times |
-| 30-day dashboard, 1 million events | 28 ms | 13 ms | 234 ms | 8 to 18 times |
-| 90-day dashboard, 1 million events | 60 ms | 10 ms | 310 ms | 5 to 31 times |
-| 7-day dashboard, 10 million events | 50 ms | 31 ms | 239 ms | 5 to 8 times |
-| 30-day dashboard, 10 million events | 172 ms | 87 ms | 648 ms | 4 to 7 times |
-| 90-day dashboard, 10 million events | 351 ms | 88 ms | 1,426 ms | 4 to 16 times |
-| Disk for 10 million events | 0.29 GB | | 1.6 GB | 5 times |
+| | Bloodcount, first time | After that | With ClickHouse, first time | After that | |
+|---|---|---|---|---|---|
+| 7-day dashboard, 1 million events | 11 ms | 5 ms | 148 ms | 147 ms | 14 and 28 times |
+| 30-day dashboard, 1 million events | 26 ms | 15 ms | 262 ms | 266 ms | 10 and 18 times |
+| 90-day dashboard, 1 million events | 48 ms | 10 ms | 391 ms | 386 ms | 8 and 37 times |
+| 7-day dashboard, 10 million events | 36 ms | 30 ms | 322 ms | 296 ms | 9 and 10 times |
+| 30-day dashboard, 10 million events | 112 ms | 69 ms | 893 ms | 808 ms | 8 and 12 times |
+| 90-day dashboard, 10 million events | 279 ms | 72 ms | 1,640 ms | 1,691 ms | 6 and 24 times |
+| Disk for 10 million events | 0.29 GB | | 1.6 GB | | 5 times |
 
 Its separate reports took 0.1 to 2.5 s for 30 days of 10 million events. Umami estimates most visitor counts there, so
 they are up to about 1% off. Counted exactly, ClickHouse gives the same numbers as Bloodcount. It received about 130 events a
@@ -233,16 +234,15 @@ What to keep in mind:
 
 - "First time" is right after Bloodcount started. "After that" is the same range asked again, which only reads the newest
   part; see Speed. Asked the same again within a few seconds, it takes about 1 ms, which isn't in the table.
-- Umami's times are the middle of seven runs after two to warm up. Disk use was measured
-  earlier.
+- Umami's later times are the middle of seven runs after two to warm up, in three rounds. With PostgreSQL and 10 million
+  events it was one round and three runs, because they take so long. Its servers had been in use before the first time.
 - Umami does more: revenue, session replay, heatmaps, teams and so on. It also stores more about each event, and its
   indexes, most of its disk use, serve those features too.
 - Memory isn't in the table because PostgreSQL uses what it is given, here 4 GB of cache, and Umami itself took about
-  0.5 GB. Bloodcount used 80 MB after 90-day questions about 10 million events.
+  0.5 GB. Bloodcount used up to 139 MB for 90-day questions about 10 million events.
 - PostgreSQL had the settings in `tools/umami/tune.sql`. Fewer parallel workers, to suit 4 cores, made about 4% difference.
 - Umami ran as one process, which uses one core to receive events. Four at once with PostgreSQL received about 840 a
-  second in an earlier test. Its events
-  carried the token its own script sends, which saves it some work.
+  second in an earlier test. Its events carried the token its own script sends, which saves it some work.
 - Umami saves each event before it replies. Bloodcount replies first and saves about 0.2 seconds later.
 
 `tools/umami` has everything needed to repeat this.

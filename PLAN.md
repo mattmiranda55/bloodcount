@@ -63,7 +63,8 @@ of concept, and Umami (JavaScript on Postgres) is the one to beat. It replaces a
     totals beforehand are as fast or faster for a plain overview, and slow or unable to answer anything else.
 22. Faster first-time questions: done. Visitors of pages and events that will probably lead are counted in the first pass,
     main visits need no atomic operations, loops don't branch on what can't be foreseen, and the parts of a question run at
-    the same time. With 10 million events, 90 days went from 385 to 251 ms, and 30 days from 219 to 101 ms.
+    the same time. With 10 million events, 90 days went from 385 to 251 ms, and 30 days from 219 to 101 ms. The
+    comparison was measured again after that.
 
 ## Known gaps
 

@@ -4,11 +4,11 @@
       "file": "dashboard", "show": "time", "title": "Opening a 90-day dashboard with 10 million events",
       "about": ["Time until every number is there. Shorter is better."],
       "groups": [
-        { "name": "First time", "bars": [["GoatCounter", 65.5], ["Matomo", 199.4], ["Bloodcount", 318.8], ["Plausible", 905.1], ["Umami, ClickHouse", 1426]] },
-        { "name": "After that", "bars": [["Matomo", 78.5], ["Bloodcount", 79.5], ["GoatCounter", 125.5], ["Plausible", 890.3], ["Umami, ClickHouse", 1426]] }
+        { "name": "First time", "bars": [["GoatCounter", 97.8], ["Matomo", 136.0], ["Bloodcount", 279.4], ["Plausible", 1334.6], ["Umami, ClickHouse", 1639.6]] },
+        { "name": "After that", "bars": [["Bloodcount", 71.8], ["Matomo", 130.3], ["GoatCounter", 190.0], ["Plausible", 1393.7], ["Umami, ClickHouse", 1691.4]] }
       ],
       "notes": [
-        "Umami on PostgreSQL took 33 s and is left out so the others can be told apart. Umami’s two times weren’t measured separately.",
+        "Umami on PostgreSQL took 32 s and is left out so the others can be told apart.",
         "GoatCounter and Matomo read totals prepared earlier. Matomo spent 236 s preparing these, and shows nothing newer than its last run.",
         "GoatCounter keeps only totals per page, so it can’t count a site’s visitors, filter by country, or show goals or journeys."
       ]
@@ -16,10 +16,10 @@
     {
       "file": "filter", "show": "time", "title": "The same dashboard for visitors from one country",
       "about": ["30 days, 10 million events, asked for the first time. Shorter is better."],
-      "groups": [{ "bars": [["Bloodcount", 132.2], ["Plausible", 323.8], ["Umami, ClickHouse", 335.7], ["Umami, PostgreSQL", 6066], ["Matomo", 19081.7]] }],
+      "groups": [{ "bars": [["Bloodcount", 78.4], ["Umami, ClickHouse", 438.7], ["Plausible", 457.6], ["Umami, PostgreSQL", 5741.2], ["Matomo", 20143.3]] }],
       "notes": [
-        "GoatCounter can’t do this. Matomo keeps the result, so asking again takes 69 ms, and it can prepare filters that were saved beforehand.",
-        "For Umami this is the middle of seven runs, because its first time wasn’t measured separately."
+        "GoatCounter can’t do this. Matomo keeps the result, so asking again takes 120 ms, and it can prepare filters that were saved beforehand.",
+        "The middle of three countries: the United Kingdom, Germany and India."
       ]
     },
     {
