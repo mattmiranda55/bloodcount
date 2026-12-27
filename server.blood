@@ -147,13 +147,39 @@ priv fn read_question(body: [u8]) -> Wants fails { Unclear } {
 
 priv fn stats(store: Store, cols: Cols, goals: Vec<Goal>, q: Question, filters: [Filter], now: u32, memo: Memo) -> http.Response needs { std.sys.Clock, std.tasks.Tasks } {
     let began = std.sys.Clock.now()
-    let before = headline(store, cols, q.before, q.before_to, filters, memo)
-    let more = insights(store, cols, q.points[0], q.to, q.clock.view_of(), goals.view_of(), filters, memo)
-    let paths = if q.journey == 0 { Journeys {} } else { journeys(store, cols, q.points[0], q.to, filters, q.journey, q.limit, memo) }
     let kept: Vec<Filter> = []
     for f in filters { kept.push(Filter { dim: f.dim, value: f.value.clone() }) }
-    let answered = answer(store, cols, Ask { points: q.points.clone(), to: q.to, filters: kept, limit: q.limit }, memo)
-    let here = live(store, cols, live_since(now)).visitors
+    let asked = Ask { points: q.points.clone(), to: q.to, filters: kept, limit: q.limit }
+    // None of these needs another's result. At the same time, one keeps the cores busy that another has no work for.
+    let table = cols.table()
+    let shelf = memo.shelf
+    let site = memo.site
+    let (answered, before, more, paths) = scope {
+        let a = fork {
+            let m = Memo.new(shelf, site)
+            defer (move m).close()
+            answer(store, table, asked, m)
+        }
+        let b = fork {
+            let m = Memo.new(shelf, site)
+            defer (move m).close()
+            headline(store, table, q.before, q.before_to, filters, m)
+        }
+        let c = fork {
+            let m = Memo.new(shelf, site)
+            defer (move m).close()
+            insights(store, table, q.points[0], q.to, q.clock.view_of(), goals.view_of(), filters, m)
+        }
+        let d = fork {
+            if q.journey == 0 { Journeys {} } else {
+                let m = Memo.new(shelf, site)
+                defer (move m).close()
+                journeys(store, table, q.points[0], q.to, filters, q.journey, q.limit, m)
+            }
+        }
+        (std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c), std.tasks.Task.join_ok(move d))
+    }
+    let here = live(store, table, live_since(now)).visitors
     let micros = (std.sys.Clock.now() - began) / 1000
     json_text(std.json.encode(Reply { now: answered, before, insights: more, journeys: paths, goals: goals.clone(), live: here, events: store.len(), micros }))
 }
@@ -377,7 +403,7 @@ priv fn answer_with(inbox: std.sync.Shared<std.sync.Mutex<Inbox>>, desk: std.syn
     }
     let told = std.sync.Shared.with(look.store, { store =>
         if wants.question is .Some(q) { stats(store, look.cols, look.goals, q, wants.filters.view_of(), now, look.memo) }
-        else { http.Response.json(200, live(store, look.cols, live_since(now))) }
+        else { http.Response.json(200, live(store, look.cols.table(), live_since(now))) }
     })
     look.close()
     told

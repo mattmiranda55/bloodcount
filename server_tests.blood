@@ -52,7 +52,7 @@ test "a page view travels from the script to the dashboard" {
                 st.absorb(inbox)
                 let cols = st.sites[0].read()?
                 defer cols.close()
-                twice_answer(st.sites[0].store, cols, Ask { points: [0], to: std.u32.MAX, filters: [], limit: 5 })
+                twice_answer(st.sites[0].store, cols.table(), Ask { points: [0], to: std.u32.MAX, filters: [], limit: 5 })
             })
             assert got.totals == Totals { views: 1, visitors: 1, visits: 1, bounces: 1, seconds: 0 }
             let firsts: Vec<str> = []

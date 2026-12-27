@@ -113,9 +113,9 @@ test "goals, returning visitors and busy hours match a slow and obvious recount"
                 for end in [to, day_begins(clock, unit_of(clock, s.ts[190], 86_400))] {
                     let inside: Vec<u64> = rows.filter { i => s.ts[i] < end }
                     let picked = if filters.is_empty() { inside } else { matching(s, from, end, filters.view_of()) }
-                    let got = twice_insights(s, cols, from, end, clock, goals.view_of(), filters.view_of())
+                    let got = twice_insights(s, cols.table(), from, end, clock, goals.view_of(), filters.view_of())
                     for grain in [Grain { rows: 1, visits: 1 }, Grain { rows: 7, visits: 3 }] {
-                        assert twice_insights(s, cols, from, end, clock, goals.view_of(), filters.view_of(), grain) == got
+                        assert twice_insights(s, cols.table(), from, end, clock, goals.view_of(), filters.view_of(), grain) == got
                     }
                     assert got.hours == slow_hours(s, picked.view_of(), clock)
                     for g in 0..goals.len() { assert got.goals[g] == slow_reach(s, picked.view_of(), goals[g]) }
@@ -133,13 +133,13 @@ test "an empty site or range has no insights, and all of time is not slow" {
         for s in [Store.new(1), traffic(1, 20)] {
             let cols = Cols.of(s)
             defer cols.close()
-            let got = twice_insights(s, cols, 0, 10, utc.view_of(), goals.view_of(), [])
+            let got = twice_insights(s, cols.table(), 0, 10, utc.view_of(), goals.view_of(), [])
             assert got.returning.is_empty() && got.goals == [[0]] && got.hours.len() == 168
         }
         let s = traffic(1, 20)
         let cols = Cols.of(s)
         defer cols.close()
-        let got = twice_insights(s, cols, 0, std.u32.MAX, utc.view_of(), goals.view_of(), [])
+        let got = twice_insights(s, cols.table(), 0, std.u32.MAX, utc.view_of(), goals.view_of(), [])
         assert got.returning.len() < 40 && got.goals[0][0] > 0
     }
 }

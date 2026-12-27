@@ -11,7 +11,7 @@ fn with_shelf<R>(room: u64, f: |Memo| -> R from { f }) -> R {
 }
 
 // Each asks twice, so that every test of these also checks what comes off the shelf.
-fn twice_answer(s: Store, c: Cols, ask: Ask, grain: Grain = GRAIN) -> Answer needs { std.tasks.Tasks } {
+fn twice_answer(s: Store, c: Table, ask: Ask, grain: Grain = GRAIN) -> Answer needs { std.tasks.Tasks } {
     with_shelf(SHELF_BYTES) { m =>
         let first = answer(s, c, ask, m, grain)
         assert answer(s, c, ask, m, grain) == first
@@ -19,7 +19,7 @@ fn twice_answer(s: Store, c: Cols, ask: Ask, grain: Grain = GRAIN) -> Answer nee
     }
 }
 
-fn twice_headline(s: Store, c: Cols, from: u32, to: u32, filters: [Filter], grain: Grain = GRAIN) -> Totals needs { std.tasks.Tasks } {
+fn twice_headline(s: Store, c: Table, from: u32, to: u32, filters: [Filter], grain: Grain = GRAIN) -> Totals needs { std.tasks.Tasks } {
     with_shelf(SHELF_BYTES) { m =>
         let first = headline(s, c, from, to, filters, m, grain)
         assert headline(s, c, from, to, filters, m, grain) == first
@@ -27,7 +27,7 @@ fn twice_headline(s: Store, c: Cols, from: u32, to: u32, filters: [Filter], grai
     }
 }
 
-fn twice_insights(s: Store, c: Cols, from: u32, to: u32, clock: [Shift], goals: [Goal], filters: [Filter], grain: Grain = GRAIN) -> Insights needs { std.tasks.Tasks } {
+fn twice_insights(s: Store, c: Table, from: u32, to: u32, clock: [Shift], goals: [Goal], filters: [Filter], grain: Grain = GRAIN) -> Insights needs { std.tasks.Tasks } {
     with_shelf(SHELF_BYTES) { m =>
         let first = insights(s, c, from, to, clock, goals, filters, m, grain)
         assert insights(s, c, from, to, clock, goals, filters, m, grain) == first
@@ -35,7 +35,7 @@ fn twice_insights(s: Store, c: Cols, from: u32, to: u32, clock: [Shift], goals: 
     }
 }
 
-fn twice_journeys(s: Store, c: Cols, from: u32, to: u32, filters: [Filter], length: u64, limit: u64, grain: Grain = GRAIN) -> Journeys needs { std.tasks.Tasks } {
+fn twice_journeys(s: Store, c: Table, from: u32, to: u32, filters: [Filter], length: u64, limit: u64, grain: Grain = GRAIN) -> Journeys needs { std.tasks.Tasks } {
     with_shelf(SHELF_BYTES) { m =>
         let first = journeys(s, c, from, to, filters, length, limit, m, grain)
         assert journeys(s, c, from, to, filters, length, limit, m, grain) == first
@@ -72,8 +72,9 @@ test "a site that keeps growing never gets an outdated answer from the shelf" (s
                 // Often only a few more, so that visits are caught halfway.
                 x = std.hash.wymix(x, 0x9E3779B97F4A7C15) | 1
                 for _ in 0..if (x >> 3) % 2 == 0 { 3u64 } else { 1 + (x >> 4) % 30 } { if done < hits.len() { all.add(hits[done]); done += 1 } }
-                let c = Cols.of(all)
-                defer c.close()
+                let cols = Cols.of(all)
+                let c = cols.table()
+                defer cols.close()
                 ranges.push((hits[if (x >> 8) % 3 == 0 { (x >> 12) % done } else { 0 }].ts, hits[done - 1].ts + 1))
                 for back in 1..=std.num.min(3u64, ranges.len()) {
                     let (from, to) = ranges[ranges.len() - back]
@@ -178,8 +179,9 @@ test "a visit that goes on after a range has ended still changes its last page t
             let exits: Vec<str> = []
             for k in 0..4u32 {
                 s.add(plain(start + k * 100, if k == 1 { 2 } else { 1 }, "/$k"))
-                let c = Cols.of(s)
-                defer c.close()
+                let cols = Cols.of(s)
+                let c = cols.table()
+                defer cols.close()
                 // Just the first event, whose visit ends on whichever page is the latest.
                 exits.push(answer(s, c, Ask { points: [start], to: start + 1, filters: [], limit: 5 }, m).panels[EXIT][0].name.clone())
             }
@@ -200,13 +202,15 @@ test "a name that only leads later is counted right in pieces that were found be
             let grain = Grain { rows: 9, visits: 4 }
             // The first piece goes on the shelf while the name is still the last of many.
             s.add(plain(start + 2_600_000, 999, "n0"))
-            let early = Cols.of(s)
+            let early_cols = Cols.of(s)
+            let early = early_cols.table()
             assert answer(s, early, ask, m, grain).panels[PAGE][0].name == "n0"
-            early.close()
+            early_cols.close()
             for month in 1..4u32 {
                 for k in 0..10u32 { s.add(plain(start + month * 2_600_000 + 10 + k, k.to_u64() / 2 + 1, "late")) }
-                let c = Cols.of(s)
-                defer c.close()
+                let cols = Cols.of(s)
+                let c = cols.table()
+                defer cols.close()
                 for _ in 0..2 {
                     let got = answer(s, c, ask, m, grain)
                     for d in 0..=EXIT {

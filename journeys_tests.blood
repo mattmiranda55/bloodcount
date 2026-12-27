@@ -22,8 +22,9 @@ test "journeys match a slow and obvious recount" (seed: u64) {
     provide { std.tasks.PoolTasks } {
         // Close together, so visits are long enough to have five steps.
         let s = spread(seed + 1, 300, 200)
-        let c = Cols.of(s)
-        defer c.close()
+        let cols = Cols.of(s)
+        let c = cols.table()
+        defer cols.close()
         let from = s.ts[30] + 7
         let to = s.ts[270] + 3
         let sets: Vec<Vec<Filter>> = [[], [Filter { dim: ENTRY, value: "/p1" }], [Filter { dim: PAGE, value: "/p4" }, Filter { dim: DEVICE, value: "d1" }], [Filter { dim: DEVICE, value: "no" }]]

@@ -81,19 +81,38 @@ pub fn Cols.col(c: Cols, k: u64) -> [u8] from { c } { c.maps.view_linear()[k].vi
 
 /// The column holding a dimension that is fixed per visit.
 @inline
-pub fn Cols.codes_of(c: Cols, dim: u64) -> [u8] from { c } {
-    c.col(if dim == ENTRY { C_ENTRY } else if dim == EXIT { C_EXIT } else { C_FACTS + dim - SOURCE })
-}
+pub fn column_of(dim: u64) -> u64 { if dim == ENTRY { C_ENTRY } else if dim == EXIT { C_EXIT } else { C_FACTS + dim - SOURCE } }
+
+@inline
+pub fn Cols.codes_of(c: Cols, dim: u64) -> [u8] from { c } { c.col(column_of(dim)) }
 
 /// The first row at or after `ts`.
-pub fn Cols.row_at(c: Cols, ts: u32) -> u64 {
-    let times = c.col(C_TS)
-    loop (lo: u64 = 0, hi: u64 = c.all.events) {
+pub fn Cols.row_at(c: Cols, ts: u32) -> u64 { first_at(c.col(C_TS), ts) }
+
+priv fn first_at(times: [u8], ts: u32) -> u64 {
+    loop (lo: u64 = 0, hi: u64 = times.len / 4) {
         if lo >= hi { break lo }
         let mid = lo + (hi - lo) / 2
         if cell(times, mid) < ts { continue(mid + 1, hi) } else { continue(lo, mid) }
     }
 }
+
+/// The same columns to look at, which several cores can do at once.
+pub struct Table { columns: Vec<[u8]>, pub all: Mark }
+
+pub fn Cols.table(c: Cols) -> Table from { c } {
+    let columns: Vec<[u8]> = []
+    for k in 0..COLUMNS { columns.push(c.col(k)) }
+    Table { columns, all: c.all }
+}
+
+@inline
+pub fn Table.col(t: Table, k: u64) -> [u8] from { t } { t.columns[k] }
+
+@inline
+pub fn Table.codes_of(t: Table, dim: u64) -> [u8] from { t } { t.col(column_of(dim)) }
+
+pub fn Table.row_at(t: Table, ts: u32) -> u64 { first_at(t.col(C_TS), ts) }
 
 /// Adds the part of column `c` that is still in memory to `out`.
 priv fn Store.push_column(s: Store, c: u64, mut out: std.bytes.Bytes) {

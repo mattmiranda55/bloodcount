@@ -55,7 +55,8 @@ priv fn busier(a: (Trail, u32), b: (Trail, u32)) -> bool {
     false
 }
 
-const PILES: u64 = 16
+/// Enough that the table of each pile fits in a core's own cache.
+const PILES: u64 = 64
 
 /// The full trails whose hash falls in one of `PILES` ranges. A table twice as large as it has to be, where a trail is at
 /// the first free place after the one its hash gives.
@@ -65,9 +66,9 @@ struct Pile { slots: Vec<(Trail, u32)>, used: u64, total: u64 }
 priv fn Trail.hash_of(t: Trail) -> u64 { std.hash.wymix(t.ab ^ 0x9E3779B97F4A7C15, t.cd ^ t.e.to_u64() ^ 0xD6E8FEB86659FD93) }
 
 @inline
-priv fn Trail.pile(t: Trail) -> u64 { t.hash_of() >> 60 }
+priv fn Trail.pile(t: Trail) -> u64 { t.hash_of() >> 58 }
 
-fn Pile.new() -> Pile { Pile { slots: Vec.filled(256, (Trail {}, 0u32)), used: 0, total: 0 } }
+fn Pile.new() -> Pile { Pile { slots: Vec.filled(64, (Trail {}, 0u32)), used: 0, total: 0 } }
 
 /// Counts a trail `n` times.
 @inline
@@ -118,7 +119,7 @@ priv fn sort_trails(notes: [u32], length: u64) -> Sorted {
 }
 
 /// Counts how many visits began with each path of `length` steps. Shorter visits aren't in any path.
-pub fn journeys(s: Store, c: Cols, from: u32, to: u32, filters: [Filter], length: u64, limit: u64, memo: Memo, grain: Grain = GRAIN) -> Journeys needs { std.tasks.Tasks } {
+pub fn journeys(s: Store, c: Table, from: u32, to: u32, filters: [Filter], length: u64, limit: u64, memo: Memo, grain: Grain = GRAIN) -> Journeys needs { std.tasks.Tasks } {
     let piles: Vec<Pile> = []
     for _ in 0..PILES { piles.push(Pile.new()) }
     let (lo, hi) = rows_of(c, from, to)
@@ -182,7 +183,7 @@ priv fn add_paths(mut piles: Vec<Pile>, lists: [Vec<(Trail, u32)>]) needs { std.
 ///
 /// Each chunk of visits reads only the rows that can hold them. Full trails are then dealt out by hash, so that equal
 /// ones meet on the same core and each core's leaders are true leaders.
-priv fn deal_trails(s: Store, c: Cols, span: Span, filters: [Filter], length: u64, mut piles: Vec<Pile>) needs { std.tasks.Tasks } {
+priv fn deal_trails(s: Store, c: Table, span: Span, filters: [Filter], length: u64, mut piles: Vec<Pile>) needs { std.tasks.Tasks } {
     let keep = chosen(s, c, span, filters)
     let rows = chunks(span.lo, span.hi, span.grain.rows / 4 + 1)
     let (visit_of, page, event_of) = (c.col(C_VISIT), c.col(C_PAGE), c.col(C_EVENT))

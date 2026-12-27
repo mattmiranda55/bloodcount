@@ -75,7 +75,7 @@ one is used that hard, everyone looking at a shared page has to wait for their n
 
 Measured on an Apple M5 with 10 cores, using made-up traffic. Times are for everything on the dashboard at once,
 including three goals, journeys and the comparison with the period before, and are the middle of several runs. They predate
-a change that made questions about a quarter to a third faster on the Linux computer below.
+changes that made questions about half as long on the Linux computer below, but take more memory while they run.
 
 | Events stored | 7 days | 30 days | 90 days | Memory at start | Right after 90-day questions | Once quiet | Start-up | Disk |
 |---|---|---|---|---|---|---|---|---|
@@ -88,10 +88,14 @@ asking again, also hours later with new events, only reads the newest part. On a
 
 | Range | First time | After that |
 |---|---|---|
-| 90 days, 1 million events | 60 ms | 10 ms |
-| 30 days, 10 million events in 90 days | 172 ms | 87 ms |
-| 90 days, 10 million events in 90 days | 351 ms | 88 ms |
-| A year, 10 million events in a year | 417 ms | 49 ms |
+| 90 days, 1 million events | 41 ms | 8 ms |
+| 7 days, 10 million events in 90 days | 32 ms | 28 ms |
+| 30 days, 10 million events in 90 days | 101 ms | 62 ms |
+| 90 days, 10 million events in 90 days | 251 ms | 65 ms |
+| A year, 10 million events in a year | 324 ms | 23 ms |
+
+In the same runs, the version before took 64, 60, 219, 385 and 537 ms the first time. This one uses more memory while it
+works: 139 instead of 80 MB for 90 days of 10 million events.
 
 This takes at most 64 MB, for all sites together, and is dropped after ten minutes without use or when the program stops.
 Other filters, goals or time zones count as a new question. Up to 30 days are read again, because months end when visitors
@@ -114,7 +118,8 @@ slower. On Linux with 4 cores and 10 million events, 32 connections asking a sha
 owner's own 90-day dashboard at about 0.5 s, and 1 s at worst, close to its usual time. Without the limit it took 14 s.
 
 On the same Linux computer, a question about one day took 17 ms while a 90-day one was always running, and 19 ms with
-three of them. When questions waited for each other that was 349 and 691 ms. Three at once used 245 MB instead of 101 MB.
+three of them. When questions waited for each other that was 349 and 691 ms. Since questions became faster, by keeping the
+cores busier, it is about 22 ms with one instead of 13 ms in the same test before. Three at once used 245 MB instead of 101 MB.
 
 With 50 people on the same 90-day dashboard, each asking every 2 seconds, most answers there took 1 ms and the processor was
 8% busy. Before answers were shared they took 12 s, and it was 95% busy.
@@ -164,6 +169,8 @@ The same made-up events in Bloodcount, [Umami](https://github.com/umami-software
   show goals or journeys.
 - Matomo's page views and visits matched exactly. It doesn't count visitors for a range unless told to. Plausible estimates
   visitors and visits, so those are up to about 1% off. GoatCounter's total matched what these events should add up to.
+- **Bloodcount has become faster since:** in a later test of only Bloodcount, first times were 35 to 54% shorter for these
+  three ranges. The charts and tables here and below still show the older version, because the others weren't measured again.
 - Bloodcount's times are for its whole page, the others' for the requests their overview sends. It was measured next to each
   of them, and its own times differed by up to a quarter, so the charts show the middle of all runs.
 - Plausible stored its events in ClickHouse 25.8, Matomo in MariaDB 10.11 with a 4 GB cache, and GoatCounter in PostgreSQL
