@@ -23,13 +23,27 @@ priv fn Trail.at(t: Trail, k: u64) -> u32 {
     if k < 2 { (t.ab >> (32 * k) & 0xFFFF_FFFF).to_u32() } else if k < 4 { (t.cd >> (32 * (k - 2)) & 0xFFFF_FFFF).to_u32() } else { t.e }
 }
 
-/// Adds a step unless the trail is full or already ends with it, as when a page is reloaded.
+/// How a trail is written down while it grows: how many steps it has plus 1, then the steps plus 2, so none looks like the
+/// start. It begins as 1s because of how Linux treats zeros; see `Seen`.
+const NOTES: u64 = 8
+
+/// Adds a step to the trail noted at `at`, unless it is full or already ends with that step, as when a page is reloaded.
+/// It always writes and then decides whether that counts, because a processor can't guess which it will be.
 @inline
-priv fn Trail.follow(mut t: Trail, step: u32, most: u64) {
-    let n = t.len.to_u64()
-    if n == most || (n > 0 && t.at(n - 1) == step) { return }
-    if n < 2 { t.ab |= step.to_u64() << (32 * n) } else if n < 4 { t.cd |= step.to_u64() << (32 * (n - 2)) } else { t.e = step }
-    t.len += 1
+priv fn follow(mut notes: Vec<u32>, at: u64, step: u32, most: u64) {
+    let next = notes[at].to_u64()
+    let more = (if notes[at + next - 1] != step + 2 { 1u32 } else { 0 }) & (if next <= most { 1u32 } else { 0 })
+    notes[at + next] = step + 2
+    notes[at] += more
+}
+
+/// The trail noted at `at`, which has `length` steps.
+@inline
+priv fn noted(notes: [u32], at: u64, k: u64, length: u64) -> u64 { if k <= length { (notes[at + k] - 2).to_u64() } else { 0 } }
+
+@inline
+priv fn Trail.noted(notes: [u32], at: u64, length: u64) -> Trail {
+    Trail { ab: noted(notes, at, 1, length) | noted(notes, at, 2, length) << 32, cd: noted(notes, at, 3, length) | noted(notes, at, 4, length) << 32, e: noted(notes, at, 5, length).to_u32(), len: length.to_u32() }
 }
 
 /// More visits first, then the path whose names were seen first, so the order never depends on how work was cut up.
@@ -83,14 +97,19 @@ priv fn Pile.grow(mut p: Pile) {
 /// The full trails of some visits, a pile at a time: pile `p` gets `trails[ends[p]..ends[p + 1]]`.
 struct Sorted { trails: Vec<Trail>, ends: Vec<u64> }
 
-priv fn sort_trails(all: [Trail], length: u64) -> Sorted {
+priv fn sort_trails(notes: [u32], length: u64) -> Sorted {
+    let all: Vec<Trail> = Vec.with_capacity(notes.len / NOTES)
     let ends: Vec<u64> = Vec.filled(PILES + 1, 0)
-    for t in all { if t.len.to_u64() == length { ends[t.pile() + 1] += 1 } }
+    for v in 0..notes.len / NOTES {
+        if notes[v * NOTES].to_u64() != length + 1 { continue }
+        let t = Trail.noted(notes, v * NOTES, length)
+        ends[t.pile() + 1] += 1
+        all.push(t)
+    }
     for p in 0..PILES { ends[p + 1] += ends[p] }
     let next = ends.clone()
     let trails: Vec<Trail> = Vec.filled(ends[PILES], Trail {})
     for t in all {
-        if t.len.to_u64() != length { continue }
         let p = t.pile()
         trails[next[p]] = t
         next[p] += 1
@@ -173,7 +192,7 @@ priv fn deal_trails(s: Store, c: Cols, span: Span, filters: [Filter], length: u6
     while at < visits.len() {
         let end = wave_end(at, visits.len())
         let dealt = std.tasks.par_map_dynamic(visits.view_of()[at..end], 1) { g =>
-            let trails: Vec<Trail> = Vec.filled(g.1 - g.0, Trail {})
+            let notes: Vec<u32> = Vec.filled((g.1 - g.0) * NOTES, 1)
             for r in 0..rows.len() {
                 if ranges[r].0 >= g.1 || ranges[r].0 + ranges[r].1 <= g.0 { continue }
                 for i in rows[r].0..rows[r].1 {
@@ -181,12 +200,10 @@ priv fn deal_trails(s: Store, c: Cols, span: Span, filters: [Filter], length: u6
                     if visit < g.0 || visit >= g.1 { continue }
                     if keep is .Some(k) && k[visit - span.base] == 0 { continue }
                     let event = cell(event_of, i)
-                    let t = trails[visit - g.0]
-                    t.follow(if event == 0 { cell(page, i) * 2 } else { event * 2 + 1 }, length)
-                    trails[visit - g.0] = t
+                    follow(mut notes, (visit - g.0) * NOTES, if event == 0 { cell(page, i) * 2 } else { event * 2 + 1 }, length)
                 }
             }
-            sort_trails(trails.view_of(), length)
+            sort_trails(notes.view_of(), length)
         }
         std.tasks.par_for_chunks_mut(mut piles, 1) { h, mut one =>
             for d in dealt {

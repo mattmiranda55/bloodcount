@@ -220,14 +220,16 @@ priv fn returning(s: Store, c: Cols, span: Span, keep: Option<Vec<u8>>, clock: [
 
     // `seen[d][n]`: who was active on day `d`, `n` days after their first.
     let seen = std.tasks.par_map_dynamic(chunks(0, count, 1), 1) { d =>
-        let sums: Vec<u64> = Vec.filled(FOLLOW_DAYS + 1, 0)
+        // The last place is for rows that don't count. Whether one does can't be foreseen, so nothing branches on it.
+        let sums: Vec<u64> = Vec.filled(FOLLOW_DAYS + 2, 0)
         let once = Once.new(day_of.len())
         for i in cuts[d.0]..cuts[d.1] {
             let who = cell(visitor, cell(visit, i).to_u64()).to_u64()
             if who < known[0] { continue }
             let mark = day_of[who - known[0]].to_u64()
-            if mark == 0 || mark > d.0 || d.1 - mark > FOLLOW_DAYS { continue }
-            if once.first(who - known[0]) { sums[d.1 - mark] += 1 }
+            // Someone new today is not back, and nobody has a mark of a later day.
+            let gone = if mark == 0 || mark > d.1 { FOLLOW_DAYS + 1 } else { std.num.min(d.1 - mark, FOLLOW_DAYS + 1) }
+            sums[gone] += once.add(who - known[0])
         }
         sums
     }
@@ -266,9 +268,11 @@ priv fn reach(s: Store, c: Cols, span: Span, keep: Option<Vec<u8>>, goals: [Goal
                 else { mark_step(s.dicts[PAGE], step, bit, true, mut pages) }
             }
         }
-        let sums = reach_in(c, span, keep, pages.view_of(), events.view_of(), n)
+        let count = pages.len()
+        pages.append_copy(events)
+        let sums = reach_in(c, span, keep, pages.view_of(), count, n)
         for g in 0..n {
-            for k in 0..out[first + g].len() { out[first + g][k] = sums[g * MOST_STEPS + k] }
+            for k in 0..out[first + g].len() { out[first + g][k] = sums[g * (MOST_STEPS + 1) + k] }
         }
         first += n
     }
@@ -295,12 +299,16 @@ struct Hand { done: Vec<u32>, sums: Vec<u64> }
 @derive(Copy)
 struct Card { who: u32, mask: u32 }
 
-/// Follows `goals` goals at once.
-priv fn reach_in(c: Cols, span: Span, keep: Option<Vec<u8>>, pages: [u32], events: [u32], goals: u64) -> Vec<u64> needs { std.tasks.Tasks } {
+/// A row that matches some step.
+@derive(Copy)
+struct Matching { row: u32, mask: u32 }
+
+/// Follows `goals` goals at once. `steps` has which steps each page matches, and after the `pages` pages each event.
+priv fn reach_in(c: Cols, span: Span, keep: Option<Vec<u8>>, steps: [u32], pages: u64, goals: u64) -> Vec<u64> needs { std.tasks.Tasks } {
     // Each hand gets a range of visitors.
     let shift = hand_size(span.people)
     let hands: Vec<Hand> = []
-    for _ in 0..(span.people >> shift) + 1 { hands.push(Hand { done: Vec.filled(1u64 << shift, 0), sums: Vec.filled(goals * MOST_STEPS, 0) }) }
+    for _ in 0..(span.people >> shift) + 1 { hands.push(Hand { done: zeros(1u64 << shift), sums: Vec.filled(goals * (MOST_STEPS + 1), 0) }) }
     let (visit_of, page, event_of, visitor) = (c.col(C_VISIT), c.col(C_PAGE), c.col(C_EVENT), c.col(C_WHO))
     let rows = chunks(span.lo, span.hi, span.grain.rows)
     let at: u64 = 0
@@ -309,11 +317,19 @@ priv fn reach_in(c: Cols, span: Span, keep: Option<Vec<u8>>, pages: [u32], event
         let dealt = std.tasks.par_map_dynamic(rows.view_of()[at..end], 1) { r =>
             let cards: Vec<Vec<Card>> = []
             for _ in 0..hands.len() { cards.push([]) }
+            // First which rows match at all. That can't be foreseen, so each is written down, and only stays if it does.
+            let hits: Vec<Matching> = Vec.filled(r.1 - r.0 + 1, Matching { row: 1, mask: 1 })
+            let found: u64 = 0
             for i in r.0..r.1 {
                 let event = cell(event_of, i).to_u64()
-                let mask = if event == 0 { pages[cell(page, i).to_u64()] } else { events[event] }
-                if mask == 0 { continue }
-                let visit = cell(visit_of, i).to_u64()
+                let viewed = cell(page, i).to_u64()
+                let mask = steps[if event == 0 { viewed } else { pages + event }]
+                hits[found] = Matching { row: (i - r.0).to_u32(), mask }
+                found += if mask == 0 { 0 } else { 1 }
+            }
+            for h in 0..found {
+                let mask = hits[h].mask
+                let visit = cell(visit_of, r.0 + hits[h].row.to_u64()).to_u64()
                 if keep is .Some(k) && k[visit - span.base] == 0 { continue }
                 let who = cell(visitor, visit).to_u64() - span.first_who
                 cards[who >> shift].push(Card { who: (who & ((1u64 << shift) - 1)).to_u32(), mask })
@@ -329,18 +345,17 @@ priv fn reach_in(c: Cols, span: Span, keep: Option<Vec<u8>>, pages: [u32], event
                         let lane = (g * 8).to_u32()
                         let step = was >> lane & 255
                         // After the last step nothing matches any more.
-                        if (x.mask >> lane & 255) >> step & 1 == 1 {
-                            one[0].sums[g * MOST_STEPS + step.to_u64()] += 1
-                            done += 1u32 << lane
-                        }
+                        let hit = (x.mask >> lane & 255) >> step & 1
+                        one[0].sums[g * (MOST_STEPS + 1) + step.to_u64()] += hit.to_u64()
+                        done += hit << lane
                     }
-                    if done != was { one[0].done[x.who.to_u64()] = done }
+                    one[0].done[x.who.to_u64()] = done
                 }
             }
         }
         at = end
     }
-    let sums: Vec<u64> = Vec.filled(goals * MOST_STEPS, 0)
+    let sums: Vec<u64> = Vec.filled(goals * (MOST_STEPS + 1), 0)
     for h in hands {
         for k in 0..sums.len() { sums[k] += h.sums[k] }
     }

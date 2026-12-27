@@ -4,8 +4,8 @@
 /// inside it. Visits and visitors are numbered from 0, so counting distinct ones is an array lookup, not a hash.
 ///
 /// Work is cut into chunks that run on every core. A chunk of rows first reports what each visit did in it. Chunks of
-/// visits then add those reports up, which gives the totals and the leading names. A last pass counts distinct
-/// visitors for just those names. All of this is done for one piece of the range at a time, and what is found in pieces
+/// visits then add those reports up, which gives the totals and the leading names. Distinct visitors are only counted for
+/// those names. For pages and events that happens along the way for the likely ones, see `Picks`. All of this is done for one piece of the range at a time, and what is found in pieces
 /// that have ended is kept; see `periods` and `Shelf`.
 namespace bloodcount
 
@@ -78,9 +78,19 @@ priv fn wave_end(at: u64, len: u64) -> u64 { std.num.min(len, at + WAVE) }
 /// Marks a name that isn't among the leaders.
 const NO_PLACE: u8 = 255
 
-/// What one visit did inside some rows.
+/// What one visit did inside some rows. `picks` has a bit for each of the `Picks` it had.
+///
+/// A new one isn't all zeros on purpose. For zeros Linux hands out memory it hasn't prepared yet, and when that is read
+/// before it is written, as here, it stops every core for a moment for each 4 kB. See also `zeros`.
 @derive(Copy)
-struct Seen { rows: u32 = 0, first: u32 = 0, last: u32 = 0, point: u32 = 0 }
+struct Seen { rows: u32 = 0, first: u32 = std.u32.MAX, last: u32 = 0, picks: u64 = 0 }
+
+/// A list of zeros that has been written to, for work that reads it first.
+fn zeros(n: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(n, 1)
+    for i in 0..n { out[i] = 0 }
+    out
+}
 
 /// Row range, and the ranges of visits and visitors it can touch. Lists of which visits pass the filters start at `base`.
 @derive(Copy)
@@ -122,7 +132,11 @@ priv fn Shared64.has(b: Shared64, at: u64) -> bool { b.words[at >> 6].load(.Rela
 /// The same for a single core.
 struct Once { seen: Vec<u64> }
 
-fn Once.new(size: u64) -> Once { Once { seen: Vec.filled(size / 64 + 1, 0) } }
+fn Once.new(size: u64) -> Once {
+    let o = Once { seen: Vec.filled(size / 64 + 1, 1) }
+    o.clear()
+    o
+}
 
 fn Once.clear(mut o: Once) {
     for i in 0..o.seen.len() { o.seen[i] = 0 }
@@ -134,6 +148,14 @@ fn Once.first(mut o: Once, at: u64) -> bool {
     let was = o.seen[at >> 6]
     o.seen[at >> 6] = was | bit
     was & bit == 0
+}
+
+/// The same, but says 1 or 0.
+@inline
+fn Once.add(mut o: Once, at: u64) -> u64 {
+    let was = o.seen[at >> 6]
+    o.seen[at >> 6] = was | 1u64 << (at & 63)
+    (was >> (at & 63) & 1) ^ 1
 }
 
 /// The lowest number in `column[lo..hi]`, and how many numbers from there reach the highest.
@@ -253,28 +275,88 @@ priv fn chosen(s: Store, c: Cols, span: Span, filters: [Filter]) -> Option<Vec<u
     .Some(all)
 }
 
-@inline
-priv fn note(mut x: Seen, ts: u32) {
-    if x.rows == 0 { x.first = ts }
-    x.last = ts
-    x.rows += 1
+/// The pages and events that will probably lead a piece, going by a sample of it. Their visitors are counted while the
+/// rows are read for the first time. A bad guess costs time, but doesn't change any answer.
+struct Picks {
+    /// For each page, and then for each event, its bit, or 0.
+    bits: Vec<u64>,
+    /// Which bit is which: pages from bit 0 on, events from `EVENT_BIT` on.
+    pages: Vec<u32>,
+    events: Vec<u32>,
 }
 
-/// What a chunk of rows found. `seen` starts at visit `base`.
-struct RowsPart { base: u64, seen: Vec<Seen>, points: Vec<Point>, pages: Vec<u32>, events: Vec<u32> }
+const EVENT_BIT: u64 = 52
+
+/// Reads a few short stretches all over the piece.
+priv fn pick(s: Store, c: Cols, span: Span, keep: Option<Vec<u8>>) -> Picks {
+    let (visit_of, page, event_of) = (c.col(C_VISIT), c.col(C_PAGE), c.col(C_EVENT))
+    let pages: Vec<u32> = Vec.filled(s.dicts[PAGE].len(), 0)
+    let events: Vec<u32> = Vec.filled(s.dicts[EVENT].len(), 0)
+    let step = (span.hi - span.lo) / 64 + 1
+    let at = span.lo
+    while at < span.hi {
+        for i in at..std.num.min(span.hi, at + std.num.min(step, 512u64)) {
+            if keep is .Some(k) && k[cell(visit_of, i).to_u64() - span.base] == 0 { continue }
+            let event = cell(event_of, i).to_u64()
+            if event == 0 { pages[cell(page, i).to_u64()] += 1 } else { events[event] += 1 }
+        }
+        at += step
+    }
+    let out = Picks { bits: Vec.filled(pages.len() + events.len(), 0), pages: [], events: [] }
+    for x in leaders(pages.view_of(), EVENT_BIT, false) {
+        out.bits[x.0.to_u64()] = 1u64 << out.pages.len()
+        out.pages.push(x.0)
+    }
+    for x in leaders(events.view_of(), 64 - EVENT_BIT, true) {
+        out.bits[pages.len() + x.0.to_u64()] = 1u64 << (EVENT_BIT + out.events.len())
+        out.events.push(x.0)
+    }
+    out
+}
+
+/// How often each of 64 bits was set. The counts of the last few numbers are kept sideways, the lowest binary digit of
+/// all 64 in the first number, so that adding takes the same few steps however many bits are set.
+struct Tally { digits: [u64; 8], waiting: u64, sums: Vec<u64> }
+
+priv fn Tally.new() -> Tally { Tally { digits: [0; 8], waiting: 0, sums: Vec.filled(64, 0) } }
+
+@inline
+priv fn Tally.add(mut t: Tally, bits: u64) {
+    let carry = bits
+    for k in 0..8 {
+        let was = t.digits[k]
+        t.digits[k] = was ^ carry
+        carry = was & carry
+    }
+    t.waiting += 1
+    if t.waiting == 255 { t.settle() }
+}
+
+priv fn Tally.settle(mut t: Tally) {
+    for b in 0..64 {
+        let n: u64 = 0
+        for k in 0..8 { n |= (t.digits[k] >> b & 1) << k }
+        t.sums[b] += n
+    }
+    t.digits = [0; 8]
+    t.waiting = 0
+}
+
+/// What a chunk of rows found. `seen` starts at visit `base`. `names` counts each page, and after those each event.
+struct RowsPart { base: u64, seen: Vec<Seen>, points: Vec<Point>, names: Vec<u32> }
 
 /// Reads the rows of chart points `from..to`, whose visits are the `visits` from `base` on. Points aren't shared between
 /// chunks, so each can count its visitors alone.
-priv fn read_rows(s: Store, c: Cols, span: Span, keep: Option<Vec<u8>>, cuts: [u64], from: u64, to: u64, base: u64, visits: u64, names: bool) -> RowsPart {
+///
+/// Whether a row starts a visit, or is an event or someone's first of the day, can't be foreseen. So instead of branching
+/// on it, which would make the processor guess and start over, every row does the same and adds 0 or 1.
+priv fn read_rows(s: Store, c: Cols, span: Span, keep: Option<Vec<u8>>, picks: Option<Picks>, cuts: [u64], from: u64, to: u64, base: u64, visits: u64) -> RowsPart {
     let (ts, visit_of, page, event_of, who) = (c.col(C_TS), c.col(C_VISIT), c.col(C_PAGE), c.col(C_EVENT), c.col(C_WHO))
-    let part = RowsPart {
-        base, seen: Vec.filled(visits, Seen {}), points: [],
-        pages: Vec.filled(if names { s.dicts[PAGE].len() } else { 0 }, 0),
-        events: Vec.filled(if names { s.dicts[EVENT].len() } else { 0 }, 0),
-    }
+    let names = picks.is_some()
+    let pages = s.dicts[PAGE].len()
+    let part = RowsPart { base, seen: Vec.filled(visits, Seen {}), points: [], names: Vec.filled(if names { pages + s.dicts[EVENT].len() } else { 0 }, 0) }
     let once = Once.new(if names { span.people } else { 0 })
     for p in from..to {
-        let mark = (p + 1).to_u32()
         let point = Point { at: 0, views: 0, visitors: 0 }
         if cuts[p] == cuts[p + 1] {
             part.points.push(point)
@@ -285,15 +367,18 @@ priv fn read_rows(s: Store, c: Cols, span: Span, keep: Option<Vec<u8>>, cuts: [u
             let visit = cell(visit_of, i).to_u64()
             if keep is .Some(k) && k[visit - span.base] == 0 { continue }
             let event = cell(event_of, i).to_u64()
-            if event == 0 { point.views += 1 }
+            point.views += if event == 0 { 1 } else { 0 }
             let x = part.seen[visit - base]
-            note(mut x, cell(ts, i))
-            if names {
-                if event == 0 { part.pages[cell(page, i).to_u64()] += 1 } else { part.events[event] += 1 }
-                if x.point != mark {
-                    x.point = mark
-                    if once.first(cell(who, visit).to_u64() - span.first_who) { point.visitors += 1 }
-                }
+            let time = cell(ts, i)
+            x.first = std.num.min(x.first, time)
+            x.last = time
+            x.rows += 1
+            if picks is .Some(g) {
+                let viewed = cell(page, i).to_u64()
+                let name = if event == 0 { viewed } else { pages + event }
+                part.names[name] += 1
+                x.picks |= g.bits[name]
+                point.visitors += once.add(cell(who, visit).to_u64() - span.first_who)
             }
             part.seen[visit - base] = x
         }
@@ -313,42 +398,40 @@ priv fn add_up(rows: [RowsPart], lo: u64, hi: u64) -> Vec<Seen> {
             if x.rows == 0 { continue }
             // Row chunks are in time order, so later ones only move the end.
             let y = all[v - lo]
-            if y.rows == 0 { y.first = x.first }
+            y.first = std.num.min(y.first, x.first)
             y.last = x.last
             y.rows += x.rows
+            y.picks |= x.picks
             all[v - lo] = y
         }
     }
     all
 }
 
-/// One visit of each visitor, as its number + 1 counted from the first visit there is, or 0 while there is none. It
-/// doesn't matter which visit it is, as long as everyone agrees.
-struct Mains { visits: Vec<std.sync.Atomic<u32>> }
+/// The first visit of each visitor that counts, as its number + 1, or 0 while there is none, and what it had of the
+/// `Picks`. This is their main visit.
+///
+/// Visitors are numbered in the order they first appear, so a visit by someone with a higher number than everyone before
+/// must be their first. Those are written down straight away, each by one core. The rest wait for `settle`.
+struct Mains { visits: Vec<std.sync.Atomic<u32>>, picks: Vec<std.sync.Atomic<u64>> }
 
-priv fn Mains.new(people: u64) -> Mains {
+priv fn Mains.new(people: u64, names: bool) -> Mains {
     let visits: Vec<std.sync.Atomic<u32>> = Vec.with_capacity(people)
     for _ in 0..people { visits.push(std.sync.Atomic.new(0u32)) }
-    Mains { visits }
+    let picks: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(if names { people } else { 0 })
+    if names { for _ in 0..people { picks.push(std.sync.Atomic.new(0u64)) } }
+    Mains { visits, picks }
 }
 
-/// The main visit of visitor `who`, which becomes `visit` if they have none yet. Both count from 1.
-@inline
-priv fn Mains.of(m: Mains, who: u64, visit: u32) -> u32 {
-    let was = m.visits[who].load(.Relaxed)
-    if was != 0 { return was }
-    let (was, won) = m.visits[who].compare_exchange(0, visit, .Relaxed, .Relaxed)
-    if won { visit } else { was }
-}
-
-/// A visit by someone who has another main visit.
+/// A visit by someone who was here before, and once that is known, their main visit.
 @derive(Copy)
-struct Again { visit: u32, main: u32 }
+struct Again { visit: u32, main: u32, picks: u64 }
 
 /// What a chunk of visits found. `counts` is indexed by dimension from `SOURCE`, and has the visits with each name in the
 /// lower half of a number and the main visits in the upper half.
 /// `again` is dealt out by visitor, `hand_size` of them to a hand.
-struct VisitsPart { totals: Totals, counts: Vec<Vec<u64>>, again: Vec<Vec<Again>> }
+/// `picks` has the main visits with each of the `Picks`.
+struct VisitsPart { totals: Totals, counts: Vec<Vec<u64>>, again: Vec<Vec<Again>>, picks: Vec<u64> }
 
 /// How many visitors a hand has, as a power of two: few enough that what is seen of them fits in a core's own cache.
 fn hand_size(people: u64) -> u64 {
@@ -359,35 +442,56 @@ fn hand_size(people: u64) -> u64 {
 
 const MAIN: u64 = 1 << 32
 
-/// Works out visits `lo..hi`, of which `rows` must have every row.
-priv fn read_visits(s: Store, c: Cols, span: Span, rows: [RowsPart], mains: Mains, lo: u64, hi: u64, names: bool) -> VisitsPart {
+/// Works out visits `lo..hi`, of which `rows` must have every row. Before them, visitors below `before` had appeared.
+priv fn read_visits(s: Store, c: Cols, span: Span, rows: [RowsPart], mains: Mains, before: u64, lo: u64, hi: u64, names: bool) -> VisitsPart {
     let all = add_up(rows, lo, hi)
     let who = c.col(C_WHO)
-    let part = VisitsPart { totals: Totals {}, counts: [], again: [] }
+    let part = VisitsPart { totals: Totals {}, counts: [], again: [], picks: [] }
     let shift = hand_size(span.people)
-    if names { for _ in 0..(span.people >> shift) + 1 { part.again.push([]) } }
+    for _ in 0..(span.people >> shift) + 1 { part.again.push([]) }
+    let known = before
     // What each visit adds to the counts of its names.
     let adds: Vec<u64> = Vec.filled(if names { hi - lo } else { 0 }, 0)
+    let tally = Tally.new()
     for k in 0..all.len() {
         let x = all[k]
+        let person = cell(who, lo + k).to_u64() - span.first_who
+        let new = person >= known
+        if new { known = person + 1 }
         if x.rows == 0 { continue }
         part.totals.visits += 1
         part.totals.seconds += (x.last - x.first).to_u64()
-        if x.rows == 1 { part.totals.bounces += 1 }
-        let visit = (lo + k + 1).to_u32()
-        let person = cell(who, lo + k).to_u64() - span.first_who
-        let main = mains.of(person, visit)
-        if main == visit { part.totals.visitors += 1 }
-        if names {
-            adds[k] = if main == visit { MAIN + 1 } else { 1 }
-            if main != visit { part.again[person >> shift].push(Again { visit: visit - 1, main: main - 1 }) }
-        }
+        part.totals.bounces += if x.rows == 1 { 1 } else { 0 }
+        let visit = (lo + k).to_u32()
+        if names { adds[k] = if new { MAIN + 1 } else { 1 } }
+        if new {
+            part.totals.visitors += 1
+            mains.visits[person].store(visit + 1, .Relaxed)
+            if names {
+                mains.picks[person].store(x.picks, .Relaxed)
+                tally.add(x.picks)
+            }
+        } else { part.again[person >> shift].push(Again { visit, main: 0, picks: x.picks }) }
     }
     if names {
+        tally.settle()
+        part.picks = tally.sums
         for d in SOURCE..=EXIT {
             let codes = c.codes_of(d)
-            let counts: Vec<u64> = Vec.filled(s.dicts[dict_for(d)].len(), 0)
-            for k in 0..hi - lo { counts[cell(codes, lo + k).to_u64()] += adds[k] }
+            let size = s.dicts[dict_for(d)].len()
+            // Adding to the same number again and again has to wait for the time before. Most visits have one of a few
+            // names, so short lists are kept four times and visits take turns.
+            let lists: u64 = if size <= 2048 { 4 } else { 1 }
+            let counts: Vec<u64> = Vec.filled(size * lists, 0)
+            for k in 0..hi - lo { counts[cell(codes, lo + k).to_u64() * lists + (k & (lists - 1))] += adds[k] }
+            if lists > 1 {
+                for code in 0..size {
+                    let sum: u64 = 0
+                    for l in 0..lists { sum += counts[code * lists + l] }
+                    counts[code] = sum
+                }
+                counts.truncate(size)
+            }
             part.counts.push(counts)
         }
     }
@@ -472,7 +576,7 @@ priv fn count_late(c: Cols, span: Span, keep: Option<Vec<u8>>, boards: [Board]) 
 
 /// The same for the names of one panel about whole visits. A visitor's main visit has been counted for each of its names,
 /// and most of their other visits have the same ones, so only where a visit differs is there anything to look up.
-priv fn count_by_visit(c: Cols, span: Span, again: [Vec<Vec<Again>>], dim: u64, wanted: [u32], names: u64) -> Vec<u64> {
+priv fn count_by_visit(c: Cols, span: Span, again: [Settled], dim: u64, wanted: [u32], names: u64) -> Vec<u64> {
     let found: Vec<u64> = Vec.filled(wanted.len, 0)
     let place: Vec<u8> = Vec.filled(names, NO_PLACE)
     for k in 0..wanted.len { place[wanted[k].to_u64()] = k.to_u8() }
@@ -483,17 +587,54 @@ priv fn count_by_visit(c: Cols, span: Span, again: [Vec<Vec<Again>>], dim: u64, 
     for hand in 0..(span.people >> shift) + 1 {
         if hand > 0 { once.clear() }
         let first = span.first_who + (hand << shift)
-        for part in again {
-            for x in part[hand] {
-                let code = cell(codes, x.visit.to_u64())
-                if code == cell(codes, x.main.to_u64()) { continue }
-                let k = place[code.to_u64()]
-                if k == NO_PLACE { continue }
-                if once.first((cell(who, x.visit.to_u64()).to_u64() - first) * wanted.len + k.to_u64()) { found[k.to_u64()] += 1 }
-            }
+        for x in again[hand].again {
+            let code = cell(codes, x.visit.to_u64())
+            if code == cell(codes, x.main.to_u64()) { continue }
+            let k = place[code.to_u64()]
+            if k == NO_PLACE { continue }
+            if once.first((cell(who, x.visit.to_u64()).to_u64() - first) * wanted.len + k.to_u64()) { found[k.to_u64()] += 1 }
         }
     }
     found
+}
+
+/// What was found about one hand of visitors who came more than once. `late` has the visits that turned out to be main
+/// ones, because what came before them is filtered out or before the range.
+struct Settled { again: Vec<Again>, late: Vec<u32>, picks: Vec<u64> }
+
+/// Finds the main visit of every visit in `parts`, which are in order of time, and counts who had which of the `Picks`
+/// only in another visit than their main one.
+priv fn settle(c: Cols, span: Span, mains: Mains, parts: [Vec<Vec<Again>>], names: bool) -> Vec<Settled> needs { std.tasks.Tasks } {
+    let who = c.col(C_WHO)
+    let shift = hand_size(span.people)
+    std.tasks.par_map_dynamic(chunks(0, (span.people >> shift) + 1, 1), 1) { h =>
+        let first = h.0 << shift
+        let main: Vec<u32> = []
+        let had: Vec<u64> = []
+        for p in first..std.num.min(first + (1u64 << shift), span.people) {
+            main.push(mains.visits[p].load(.Relaxed))
+            if names { had.push(mains.picks[p].load(.Relaxed)) }
+        }
+        let out = Settled { again: [], late: [], picks: [] }
+        let tally = Tally.new()
+        for part in parts {
+            for x in part[h.0] {
+                let person = cell(who, x.visit.to_u64()).to_u64() - span.first_who - first
+                if names {
+                    let was = had[person]
+                    had[person] = was | x.picks
+                    tally.add(x.picks & (was ^ std.u64.MAX))
+                }
+                if main[person] == 0 {
+                    main[person] = x.visit + 1
+                    out.late.push(x.visit)
+                } else if names { out.again.push(Again { visit: x.visit, main: main[person] - 1, picks: 0 }) }
+            }
+        }
+        tally.settle()
+        out.picks = tally.sums
+        out
+    }
 }
 
 priv fn add_tallies(parts: [Vec<Vec<u64>>], boards: [Board]) -> Vec<Vec<u64>> {
@@ -533,13 +674,19 @@ pub struct Part {
 }
 
 /// What is only needed until the visitors of leading names have been counted.
-struct Fresh { span: Span, keep: Option<Vec<u8>>, mains: Vec<Vec<u64>>, again: Vec<Vec<Vec<Again>>> }
+/// `picked` has how many visitors had each of `picks`.
+struct Fresh { span: Span, keep: Option<Vec<u8>>, mains: Vec<Vec<u64>>, again: Vec<Settled>, picks: Option<Picks>, picked: Vec<u64> }
 
 /// Reads a piece. Point `p` covers rows `cuts[p]..cuts[p + 1]`. Without `names`, only the totals are worked out.
 priv fn read_piece(s: Store, c: Cols, span: Span, cuts: [u64], filters: [Filter], names: bool) -> (Part, Fresh) needs { std.tasks.Tasks } {
     let keep = chosen(s, c, span, filters)
     let out = Part { totals: Totals {}, points: [], counts: [], people: [] }
-    let fresh = Fresh { span, keep: .None, mains: [], again: [] }
+    let picks: Option<Picks> = if names { .Some(pick(s, c, span, keep)) } else { .None }
+    let fresh = Fresh { span, keep: .None, mains: [], again: [], picks: .None, picked: Vec.filled(64, 0) }
+    let mains = Mains.new(span.people, names)
+    let again: Vec<Vec<Vec<Again>>> = []
+    // Visitors below this have appeared so far.
+    let known: u64 = 0
     if names {
         for d in 0..=EXIT { out.counts.push(Vec.filled(s.dicts[dict_for(d)].len(), 0)) }
         for d in SOURCE..=EXIT { fresh.mains.push(Vec.filled(out.counts[d].len(), 0)) }
@@ -552,9 +699,8 @@ priv fn read_piece(s: Store, c: Cols, span: Span, cuts: [u64], filters: [Filter]
         let g = groups.len() - back
         lowest[g] = if ranges[g].1 == 0 { lowest[g + 1] } else { std.num.min(lowest[g + 1], ranges[g].0) }
     }
-    let people = Mains.new(span.people)
     // What has been seen so far of the visits that go on in later groups.
-    let open = RowsPart { base: span.base, seen: [], points: [], pages: [], events: [] }
+    let open = RowsPart { base: span.base, seen: [], points: [], names: [] }
     let g: u64 = 0
     while g < groups.len() {
         // Half as many as elsewhere, because each group is large and leaves 16 bytes for every visit in it.
@@ -562,13 +708,23 @@ priv fn read_piece(s: Store, c: Cols, span: Span, cuts: [u64], filters: [Filter]
         let rows: Vec<RowsPart> = [move open]
         let found = std.tasks.par_map_dynamic(chunks(g, end, 1), 1) { x =>
             let k = x.0
-            read_rows(s, c, span, keep, cuts, groups[k].0, groups[k].1, ranges[k].0, ranges[k].1, names)
+            read_rows(s, c, span, keep, picks, cuts, groups[k].0, groups[k].1, ranges[k].0, ranges[k].1)
         }
         for r in move found { rows.push(r) }
         let from = lowest[g]
         let ready = lowest[end]
-        let visits = std.tasks.par_map_dynamic(chunks(from, ready, span.grain.visits), 1) { r =>
-            read_visits(s, c, span, rows.view_of(), people, r.0, r.1, names)
+        let batches = chunks(from, ready, span.grain.visits)
+        let highs = std.tasks.par_map_dynamic(batches, 1) { r =>
+            let (least, n) = range_of(c.col(C_WHO), r.0, r.1)
+            least + n - span.first_who
+        }
+        let starts: Vec<u64> = []
+        for n in highs {
+            starts.push(known)
+            known = std.num.max(known, n)
+        }
+        let visits = std.tasks.par_map_dynamic(chunks(0, batches.len(), 1), 1) { b =>
+            read_visits(s, c, span, rows.view_of(), mains, starts[b.0], batches[b.0].0, batches[b.0].1, names)
         }
         let highest = ready
         for r in rows {
@@ -577,9 +733,10 @@ priv fn read_piece(s: Store, c: Cols, span: Span, cuts: [u64], filters: [Filter]
                 out.totals.views += x.views
                 if names { out.points.push(x) }
             }
-            if names && !r.pages.is_empty() {
-                add_counts(mut out.counts[PAGE], r.pages.view_of())
-                add_counts(mut out.counts[EVENT], r.events.view_of())
+            if names && !r.names.is_empty() {
+                let pages = out.counts[PAGE].len()
+                add_counts(mut out.counts[PAGE], r.names.view_of()[0..pages])
+                add_counts(mut out.counts[EVENT], r.names.view_of()[pages..r.names.len()])
             }
         }
         for v in visits {
@@ -588,6 +745,7 @@ priv fn read_piece(s: Store, c: Cols, span: Span, cuts: [u64], filters: [Filter]
             out.totals.bounces += v.totals.bounces
             out.totals.seconds += v.totals.seconds
             if names {
+                for b in 0..64 { fresh.picked[b] += v.picks[b] }
                 for d in SOURCE..=EXIT {
                     for code in 0..out.counts[d].len() {
                         let n = v.counts[d - SOURCE][code]
@@ -597,20 +755,47 @@ priv fn read_piece(s: Store, c: Cols, span: Span, cuts: [u64], filters: [Filter]
                 }
             }
         }
-        if names { for v in move visits { fresh.again.push(v.again) } }
-        open = RowsPart { base: ready, seen: add_up(rows.view_of(), ready, highest), points: [], pages: [], events: [] }
+        for v in move visits { again.push(v.again) }
+        open = RowsPart { base: ready, seen: add_up(rows.view_of(), ready, highest), points: [], names: [] }
         g = end
     }
+    fresh.again = settle(c, span, mains, again.view_of(), names)
+    for x in fresh.again {
+        out.totals.visitors += x.late.len()
+        if !names { continue }
+        for b in 0..64 { fresh.picked[b] += x.picks[b] }
+        for d in SOURCE..=EXIT {
+            let codes = c.codes_of(d)
+            for v in x.late { fresh.mains[d - SOURCE][cell(codes, v.to_u64()).to_u64()] += 1 }
+        }
+    }
     fresh.keep = keep
+    fresh.picks = picks
     (out, fresh)
 }
+
+/// Marks a name whose visitors haven't been counted.
+const NOT_YET: u64 = std.u64.MAX
 
 /// Counts the visitors of the names `wanted` in each dimension.
 priv fn count_people(c: Cols, part: Part, fresh: Fresh, wanted: [Vec<u32>]) -> Vec<Vec<(u32, u64)>> needs { std.tasks.Tasks } {
     let everyone = fresh.span.people
-    let found = count_by_row(c, fresh.span, fresh.keep, [
-        board_of(PAGE, everyone, wanted[PAGE].view_of(), part.counts[PAGE].len()), board_of(EVENT, everyone, wanted[EVENT].view_of(), part.counts[EVENT].len()),
-    ])
+    let known: Vec<Vec<u64>> = [Vec.filled(part.counts[PAGE].len(), NOT_YET), Vec.filled(part.counts[EVENT].len(), NOT_YET)]
+    if fresh.picks is .Some(g) {
+        let sums = fresh.picked
+        for k in 0..g.pages.len() { known[PAGE][g.pages[k].to_u64()] = sums[k] }
+        for k in 0..g.events.len() { known[EVENT][g.events[k].to_u64()] = sums[EVENT_BIT + k] }
+    }
+    let missing: Vec<Vec<u32>> = []
+    for d in PAGE..=EVENT { missing.push(wanted[d].filter { x => known[d][x.to_u64()] == NOT_YET }) }
+    if !missing[PAGE].is_empty() || !missing[EVENT].is_empty() {
+        let late = count_by_row(c, fresh.span, fresh.keep, [
+            board_of(PAGE, everyone, missing[PAGE].view_of(), part.counts[PAGE].len()), board_of(EVENT, everyone, missing[EVENT].view_of(), part.counts[EVENT].len()),
+        ])
+        for d in PAGE..=EVENT { for k in 0..missing[d].len() { known[d][missing[d][k].to_u64()] = late[d][k] } }
+    }
+    let found: Vec<Vec<u64>> = []
+    for d in PAGE..=EVENT { found.push(wanted[d].map { x => known[d][x.to_u64()] }) }
     // Each panel is one piece of work, so a core can keep what it has seen to itself.
     let more = std.tasks.par_map_dynamic(chunks(SOURCE, EXIT + 1, 1), 1) { d =>
         count_by_visit(c, fresh.span, fresh.again.view_of(), d.0, wanted[d.0].view_of(), part.counts[d.0].len())

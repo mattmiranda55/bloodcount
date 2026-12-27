@@ -3,8 +3,8 @@ namespace bloodcount
 /// Scrambled but repeatable traffic, with enough overlap for visits to span chart points.
 fn traffic(seed: u64, n: u64) -> Store { spread(seed, n, 900) }
 
-/// The same with up to `gap` seconds between events.
-fn spread(seed: u64, n: u64, gap: u64) -> Store {
+/// The same with up to `gap` seconds between events, and so many different pages and events.
+fn spread(seed: u64, n: u64, gap: u64, pages: u64 = 9, events: u64 = 3) -> Store {
     let s = Store.new(seed)
     let c = Cols.of(s)
     defer c.close()
@@ -17,7 +17,7 @@ fn spread(seed: u64, n: u64, gap: u64) -> Store {
         s.add(Hit {
             ts, visitor: who + 1,
             texts: [
-                "/p${(x >> 20) % 9}", if (x >> 28) % 5 == 0 { "e${(x >> 32) % 3}" } else { "" }, "s${(x >> 36) % 4}",
+                "/p${(x >> 20) % pages}", if (x >> 28) % 5 == 0 { "e${(x >> 32) % events}" } else { "" }, "s${(x >> 36) % 4}",
                 if who % 3 == 0 { "" } else { "c${who % 3}" }, "C${who % 5}", "b${who % 2}", "o${who % 4}", "d${who % 3}",
             ],
         })
@@ -99,7 +99,10 @@ fn slow_panel(s: Store, rows: [u64], d: u64) -> Map<str, (u64, u64)> {
 test "every number matches a slow and obvious recount" (seed: u64) {
     provide { std.tasks.PoolTasks } {
         // Two days, or two months to cross a rotation of visitor numbers.
-        let s = spread(seed + 1, 260, if seed % 2 == 0 { 900 } else { 60_000 })
+        // Sometimes with more pages and events than are counted while reading; see `Picks`.
+        let many = seed % 4 >= 2
+        let s = spread(seed + 1, 260, if seed % 2 == 0 { 900 } else { 60_000 }, if many { 120 } else { 9 }, if many { 30 } else { 3 })
+        assert !many || s.dicts[PAGE].len() > EVENT_BIT && s.dicts[EVENT].len() > 64 - EVENT_BIT
         let c = Cols.of(s)
         defer c.close()
         let from = s.ts[40] + 7
@@ -113,7 +116,7 @@ test "every number matches a slow and obvious recount" (seed: u64) {
         ]
         for filters in sets {
             let rows = matching(s, from, to, filters.view_of())
-            let ask = Ask { points: points.clone(), to, filters: filters.clone(), limit: 50 }
+            let ask = Ask { points: points.clone(), to, filters: filters.clone(), limit: 200 }
             let got = twice_answer(s, c, ask)
             // However the work is cut up, the answer is the same.
             for grain in [Grain { rows: 1, visits: 1 }, Grain { rows: 7, visits: 3 }, Grain { rows: 40, visits: 11 }] {
@@ -131,7 +134,7 @@ test "every number matches a slow and obvious recount" (seed: u64) {
             // With this many points the work takes several waves, and visits go on from one to the next.
             let fine: Vec<u32> = []
             for k in 0..150 { fine.push(from + (to - from) / 150 * k.to_u32()) }
-            let close = twice_answer(s, c, Ask { points: fine.clone(), to, filters: filters.clone(), limit: 50 }, Grain { rows: 1, visits: 5 })
+            let close = twice_answer(s, c, Ask { points: fine.clone(), to, filters: filters.clone(), limit: 200 }, Grain { rows: 1, visits: 5 })
             assert close.totals == got.totals && close.panels == got.panels
             for p in 0..fine.len() {
                 let end = if p + 1 < fine.len() { fine[p + 1] } else { to }
