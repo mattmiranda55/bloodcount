@@ -253,3 +253,7 @@ What to keep in mind:
 blood test
 python3 tools/embed.py    # after changing anything in web/
 ```
+
+## License
+
+[MIT](LICENSE)
